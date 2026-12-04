@@ -1,13 +1,10 @@
 #!/bin/sh
-# Install the pinned lint tools (requirements-lint.txt, plus shfmt) into build/lint-tools, which tools/lint.sh
-# uses before anything on PATH. Same versions locally and in CI, on any x86_64 or arm64 Linux. Needs Python 3.10
-# to 3.14 (semgrep has no wheels for newer Pythons; on Fedora 45: sudo dnf install python3.14) and curl.
-# The C++ checks also need g++ with libasan/libubsan and the freetype, libpng, Vulkan and OpenXR headers.
+# Installs pinned lint tools into build/lint-tools (semgrep requires Python 3.10-3.14).
 set -eu
 cd "$(dirname "$0")/.."
-SHFMT=v3.14.1 # not on PyPI under its own version; tools/check-updates.sh reports newer releases
-SHFMT_SHA256_AMD64=76e77641faa025814b77f153b29796b8e6fa2fca03e0c76a691608b86c7ea7bf
-SHFMT_SHA256_ARM64=5f2db09dae91fca848f7adbdd014632e921a383863a2ad7e0450ad3aba0c6489
+SHFMT=v3.15.0 # not on PyPI; checked by tools/check-updates.sh
+SHFMT_SHA256_AMD64=f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41
+SHFMT_SHA256_ARM64=80d76b688845a088c186a33842ab92678de473535e8c4a52a8777d0c69bd435a
 dir=build/lint-tools
 
 py=
@@ -33,7 +30,8 @@ aarch64) arch=arm64 sum=$SHFMT_SHA256_ARM64 ;;
     exit 1
     ;;
 esac
-curl -fsSL -o "$dir/bin/shfmt" "https://github.com/mvdan/sh/releases/download/$SHFMT/shfmt_${SHFMT}_linux_$arch"
-echo "$sum  $dir/bin/shfmt" | sha256sum -c --quiet -
+# shellcheck source=tools/fetch-pinned.sh
+. tools/fetch-pinned.sh
+fetch_pinned "https://github.com/mvdan/sh/releases/download/$SHFMT/shfmt_${SHFMT}_linux_$arch" "$dir/bin/shfmt" "$sum"
 chmod +x "$dir/bin/shfmt"
 echo "lint-deps: tools installed in $dir"

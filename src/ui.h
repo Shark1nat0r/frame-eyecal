@@ -1,66 +1,153 @@
-// The parent process: the UI as a SteamVR overlay panel (OpenVR). Calibration clicks on it feed the eye tracker;
-// the tracker's verdicts are read from its log. The accuracy test runs in the scene process (see scene.h).
+// Parent process: OpenVR overlay UI. Standard calibration reads tracker log verdicts; test/playground run in scene.
 #pragma once
 
 #include <openvr.h>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "canvas.h"
+#include "custom_cal.h"
+#include "custom_fit.h"
+#include "geometry.h"
+#include "playground.h"
 #include "targets.h"
 #include "test_result.h"
 #include "tracker_log.h"
+#include "tracker_record.h"
+#include "tracker_switch.h"
+#include "update.h"
 #include "vk_panel.h"
 
-enum class Screen { MENU, CAL_INTRO, CAL, CAL_DONE, TEST_INTRO, TESTING, TEST_DONE, COMPARE, MESSAGE, HELP, TERMS };
+enum class Screen {
+    MENU,
+    CAL_INTRO,
+    CAL,
+    CAL_DONE,
+    TEST_INTRO,
+    TESTING,
+    TEST_DONE,
+    COMPARE,
+    MESSAGE,
+    HELP,
+    TERMS,
+    UPDATE,
+    PLAY_MENU,
+    PLAYING,
+    TRACKER,
+    INFO,
+    CCAL_INTRO,
+    CCALIBRATING,
+    CCAL_DONE,
+    SETTINGS
+};
+// Panel hidden while scene needs focus/gaze.
+inline bool panel_hidden(Screen s) { return s == Screen::TESTING || s == Screen::PLAYING || s == Screen::CCALIBRATING; }
+// Screens that keep a custom-calibration trial (and an uncalibrated custom choice) alive.
+inline bool in_ccal_flow(Screen s) {
+    return s == Screen::CCAL_INTRO || s == Screen::CCALIBRATING || s == Screen::CCAL_DONE || s == Screen::INFO ||
+           s == Screen::MESSAGE;
+}
+enum class Upd { CHECKING, LATEST, AVAILABLE, CHECK_FAILED, INSTALLING, INSTALL_FAILED };
 
 class Ui {
   public:
-    Ui(float hz, std::string version) : rate_hz(hz), version(std::move(version)) {}
-    int run(); // until Exit or SteamVR quits; the exit code
+    explicit Ui(std::string version) : version(std::move(version)) {}
+    int run();
 
   private:
-    // ui.cpp: SteamVR, input, the scene and the tracker log
+    // ui.cpp
     bool connect();
+    void wait_for_cameras();
     void place_panel(double t);
+    void play_look();
     void handle_overlay_events(double t);
     void on_overlay_event(const vr::VREvent_t &ev, double t);
     void on_cal_click(int x, int y, double t);
     void poll_scene();
     void poll_tracker(double t);
+    void poll_update(double t);
+    void poll_cam_rate(double t);
+    void poll_tracker_switch(double t);
     void redraw(double t);
     void on_scene_line(const std::string &l);
+    bool on_play_line(const std::string &l);
     void on_tracker_line(const TrackerLine &e, double t);
     void hide_panel();
     void show_panel();
     void set_laser(bool on);
     void act(const std::string &id);
+    void check_update();
+    void install_update();
+    void clear_results();
+    void start_play();
+    void set_rec_ok(bool ok);
+    bool play_opt(const std::string &id);
+    bool play_act(const std::string &id);
     void go(Screen s);
-    void message(const std::string &title, const std::string &text, bool fatal);
+    void message(const std::string &title, const std::string &text, bool fatal,
+                 const std::string &retry_id = "test_start", const std::string &retry_label = "Test again");
     void start_test();
+    void test_losses(TestResult &r) const;
     void set_inserts(bool on);
     void save();
     void share_image();
-    [[nodiscard]] int slot_now() const { return condition_slot(log_seen, accepts_since_start, cal_stale, inserts); }
     [[nodiscard]] int cur_target() const { return kCalOrder[step]; }
-    bool next_open(); // to the next position not yet accepted, cycling; false when all are done
+    bool next_open();
     struct Px {
         double x, y;
     };
-    [[nodiscard]] Px cal_target_px() const; // where the current calibration target is on the panel
-    // ui_draw.cpp. share: the comparison as the image to share, without buttons but with versions and date
+    [[nodiscard]] Px cal_target_px() const;
+    // ui_tracker.cpp
+    void load_custom();
+    bool tracker_act(const std::string &id);
+    void choose_tracker(Tracker t);
+    void drop_uncalibrated_custom();
+    void finish_tracker_switch();
+    // Brings the tracker, active.conf, tracker.json and the camera rate in line with choice and ccal_trial.
+    void sync_tracker();
+    void cal_lost_message(const std::string &which); // which: "the one from <date> with lens inserts"
+    void on_switch_done(const Job &j);
+    void poll_ccal_start(double t);
+    void ccal_start_failed(const std::string &why);
+    void open_ccal_intro();
+    void set_force90(bool on);
+    void set_recentre(bool on);
+    void info(const std::string &key);
+    void start_custom_cal();
+    bool on_ccal_line(const std::string &l);
+    void finish_custom_cal();
+    void cancel_custom_cal();
+    [[nodiscard]] bool custom_running() const { return live.running == Running::CUSTOM; }
+    [[nodiscard]] int tracker_now() const { return custom_running() ? kCustomTracker : kStockTracker; }
+    [[nodiscard]] const StoredCal &ccal_now() const { return ccal[inserts]; }
+    [[nodiscard]] TrackerState tracker_now_state() const;
+    // Why a test on the running tracker now would not be saved (NONE: it would be, in slot inserts).
+    [[nodiscard]] NotCounted count_reason() const;
+    // ui_draw.cpp (share=true: exportable PNG without buttons)
     Canvas draw(bool share = false);
     struct MenuStatus {
         std::string status, next, primary;
         Col col;
     };
     [[nodiscard]] MenuStatus menu_status() const;
-    void btn(int y, const std::string &id, const std::string &label, int x0, int x1, Kind k = Kind::NORMAL);
-    void two(const char *id1, const char *l1, Kind k1, const char *id2, const char *l2, Kind k2, int y = kTex - 200);
+    [[nodiscard]] const char *tracker_label() const; // "Standard", "Switching...", ...
+    static bool has_info(const std::string &key); // an INFO screen exists for key
+    void terms_btn();
+    void btn(int y, const std::string &id, const std::string &label, int x0, int x1, Kind k = Kind::NORMAL, int h = 76);
+    void two(const char *id1, const char *l1, Kind k1, const char *id2, const char *l2, Kind k2, int y = kTex - 144);
+    void one(const char *id, const char *label, Kind k);
+    void three(const char *id1, const char *l1, Kind k1, const char *id2, const char *l2, Kind k2, const char *id3,
+               const char *l3);
+    void toggle_row(Canvas &c, int y, int x0, int x1, const char *label, const char *sub, const char *key, bool on,
+                    const char *off_name, const char *on_name);
     void lens(Canvas &c, int y, int x0, int x1);
     void saved_as(Canvas &c, int y, int x) const;
     void draw_menu(Canvas &c);
@@ -74,12 +161,29 @@ class Ui {
     void draw_help(Canvas &c);
     void draw_terms(Canvas &c);
     void draw_message(Canvas &c);
-    // ui_preview.cpp: development, every screen with sample data as PNG files in dir
+    void draw_update(Canvas &c);
+    void draw_play_menu(Canvas &c);
+    void draw_tracker(Canvas &c);
+    void draw_stock_card(Canvas &c);
+    void draw_custom_card(Canvas &c);
+    void draw_info(Canvas &c);
+    void draw_ccal_intro(Canvas &c);
+    void draw_ccal_done(Canvas &c);
+    void draw_settings(Canvas &c);
+    void tracker_row(Canvas &c, int y, int x0, int x1);
+    void help_btn(int x, int y, const char *key);
+    void switch_row(Canvas &c, int y, const char *label, const char *sub, const char *key, int value,
+                    std::initializer_list<const char *> names);
+    // ui_preview.cpp
     int preview(const std::string &dir);
+    template <class D> void preview_results(D &dump);
+    template <class D> void preview_messages(D &dump);
+    template <class D> void preview_update_and_play(D &dump);
+    template <class D> void preview_tracker(D &dump);
 
-    const float rate_hz; // display rate the scene asks for
-    std::string version; // of this app, from the VERSION file ("" for a dev build)
-    const double dist = 1.5; // panel distance, m
+    std::string version; // "" for dev build
+    [[nodiscard]] std::string saved_version() const { return version.empty() ? "dev" : version; } // stored with results
+    const double dist = 1.5; // m
     const double width_m = 2 * dist * tan(22 * kDeg), px_per_m = kTex / width_m;
 
     vr::IVROverlay *ov = nullptr;
@@ -87,52 +191,92 @@ class Ui {
     VkPanel gpu;
     bool use_gpu = false;
     bool shown = false;
-    double laser_back = 0; // time to switch the laser on again after a button press
+    double laser_back = 0; // time to re-enable laser after button press (see set_laser)
     TrackerLog log;
-    std::vector<std::string> early; // scene messages that arrived before the panel connected
+    std::vector<std::string> early; // scene lines received before overlay connected
 
-    // Newest test per condition [inserts][calibrated], kept in a file: a "not calibrated" test needs a SteamVR
-    // restart, which also ends this app.
-    TestResult last, res[2][2];
-    int last_slot = -1; // index into res of the newest test, -1 if it fits no condition
-    bool inserts = false, cal_stale = false; // cal_stale: lenses switched since the tracker was calibrated
+    TestResult last;
+    Results res; // [tracker][inserts]
+    int last_tracker = kStockTracker;
+    NotCounted last_reason = NotCounted::NONE; // latched with last
+    bool inserts = false, cal_stale = false; // cal_stale: lenses toggled since stock cal
     std::string res_path;
-    int test_drop_l = 0, test_drop_r = 0; // the tracker's per-eye dropouts during the running test
+    int test_drop_l = 0, test_drop_r = 0;
+    ShimStatus test_st{}; // custom tracker status at test start (pid 0 if not active)
 
     Screen screen = Screen::MENU;
-    std::string msg_title, msg_text; // MESSAGE screen
-    bool msg_fatal = false; // the scene is gone: only Exit helps
-    double clear_armed = 0; // Compare: time of the first press on "Clear results"
-    std::string saved_image; // Compare: the outcome of "Save image", shown under the buttons
+    std::string msg_title, msg_text;
+    std::string msg_retry_id, msg_retry_label; // set by message()
+    bool msg_fatal = false;
+    double clear_armed = 0;
+    std::string saved_image;
     bool saved_ok = false;
-    std::string et_version; // the eye tracker's version, from its log
+    std::string et_version;
     std::vector<Button> buttons;
-    std::string hover;
-    int accepts_since_start = 0, display_hz = 0;
-    int pre_accepts = 0; // accepted before this app opened: usually the dashboard clicks that started it
-    double cam_fps = 0;
-    bool log_seen = false, initial = true, quit = false, dirty = true, snap = true, following = false;
-    double cx = 0, cy = 0, cz = 0, last_click = 0; // panel centre while it follows the head
-    bool passthrough = false; // the panel hides while passthrough (room view) is on
+    Upd upd = Upd::CHECKING;
+    std::shared_ptr<Job> upd_job;
+    std::string upd_tag, upd_err;
+    double upd_since = 0, upd_poll = 0;
+    PlayOptions play_opts;
+    bool rec_ok = false;
+    bool play_paused = false;
+    bool look_armed = false;
+    int hover = -1; // index into buttons
 
-    // calibration state
-    std::vector<int> cal_kept; // the tracker's kept clicks since the calibration started (keep_click)
-    // a target is done while its click is among the tracker's kept ones
+    TrackerChoice choice;
+    LiveTracker live;
+    double live_poll = -10;
+    std::string custom_why; // "" if supported
+    StoredCal ccal[2]; // [inserts]
+    std::shared_ptr<Job> sw_job;
+    Tracker sw_to = Tracker::STOCK; // target of sw_job, or of the last one
+    TrackerChoice applied; // as last saved to tracker.json
+    struct ConfKey {
+        bool inserts, recentre;
+        long long created;
+        bool operator==(const ConfKey &o) const {
+            return inserts == o.inserts && recentre == o.recentre && created == o.created;
+        }
+        bool operator!=(const ConfKey &o) const { return !(*this == o); }
+    };
+    std::optional<ConfKey> conf_written; // active.conf content as last written, while the custom tracker is wanted
+    std::string sw_err;
+    Screen info_back = Screen::MENU;
+    Screen tracker_back = Screen::SETTINGS;
+    Screen ccal_back = Screen::MENU;
+    Screen terms_back = Screen::HELP;
+    std::string info_key;
+    std::vector<CalDot> cdots;
+    double ccal_since = 0, ccal_wait = 0;
+    // ccal_trial: temporary switch to custom tracker just to capture calibration; committed on success.
+    bool ccal_trial = false;
+    uint64_t ccal_token = 0; // capture request (0: not sent yet)
+    CustomFit cfit;
+    int accepts_since_start = 0, display_hz = 0;
+    // Camera fps (-1 unknown): from tracker record when readable, else log (tracker restart logs none).
+    double cam_fps = -1, log_fps = -1, cam_poll = 0;
+    TrackerRecord cam_rec;
+    RecordRate cam_rate;
+    bool log_seen = false, initial = true, quit = false, dirty = true, snap = true, following = false;
+    V3 panel_pos{0, 0, 0}; // world-locked panel centre (standing space, m)
+    double last_click = 0;
+    bool passthrough = false;
+
+    std::vector<int> cal_kept;
     [[nodiscard]] bool kept(int target) const {
         return std::find(cal_kept.begin(), cal_kept.end(), target) != cal_kept.end();
     }
     [[nodiscard]] int kept_points() const {
         return static_cast<int>(std::count_if(cal_kept.begin(), cal_kept.end(), [](int k) { return k >= 0; }));
     }
-    // an accepted click (-1: not on the square); true, with a warning shown, when it pushed out a point
+    // target=-1 for off-square clicks; returns true if an earlier point was evicted.
     bool cal_keep(int target);
-    void on_cal_verdict(const TrackerLine &e, double t); // a tracker log line during calibration
-    // accepted: all accepted clicks of this calibration, also those pushed out since (eye movement average)
-    int step = 0, attempts = 0, accepted = 0, fails_here = 0, n_slow = 0, n_eyes = 0, n_pointer = 0, n_other = 0;
-    double pending = 0, cal_start = 0, sum_l = 0, sum_r = 0;
+    void on_cal_verdict(const TrackerLine &e, double t);
+    int step = 0, fails_here = 0;
+    double pending = 0, cal_start = 0;
     std::string msg;
     Col msg_col = kText, flash_col = kGood;
-    double flash_t =
-        -10; // feedback border: shown for 1.5 s after each verdict (redrawing more often makes the overlay flicker)
+    // Feedback border shown 1.5 s per verdict (faster redraws flicker the overlay).
+    double flash_t = -10;
     bool flash_on = false;
 };

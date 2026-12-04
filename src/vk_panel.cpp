@@ -8,7 +8,7 @@
 #include "canvas.h"
 #include "vk_util.h"
 
-static std::vector<std::string> split(const std::string &s) { // at spaces
+static std::vector<std::string> split(const std::string &s) {
     std::vector<std::string> out;
     for (size_t i = 0, j = 0; i < s.size(); i = j + 1) {
         j = s.find(' ', i);
@@ -114,7 +114,7 @@ bool VkPanel::init() {
 }
 
 void VkPanel::upload(const std::vector<unsigned char> &px, vr::VROverlayHandle_t h) {
-    vkQueueWaitIdle(q); // the previous copy by SteamVR is done
+    vkQueueWaitIdle(q); // wait for SteamVR's previous copy
     memcpy(map, px.data(), px.size());
     VkCommandBufferBeginInfo bbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -135,7 +135,7 @@ void VkPanel::upload(const std::vector<unsigned char> &px, vr::VROverlayHandle_t
     reg.imageExtent = {kTex, kTex, 1};
     vkCmdCopyBufferToImage(cb, buf, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
     bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; // what SteamVR expects
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; // required by SteamVR
     bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,

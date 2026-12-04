@@ -1,4 +1,3 @@
-# The code's own conventions: 4 spaces, 120 columns, short statements on one line
 BasedOnStyle: LLVM
 IndentWidth: 4
 ColumnLimit: 120

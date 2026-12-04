@@ -13,26 +13,33 @@ struct Quat {
 };
 
 inline V3 operator-(V3 a, V3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+inline V3 operator+(V3 a, V3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+inline V3 operator*(V3 a, double s) { return {a.x * s, a.y * s, a.z * s}; }
+inline double dot(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline V3 cross(V3 a, V3 b) { return {a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x}; }
+inline V3 normalized(V3 a) {
+    const double n = sqrt(dot(a, a));
+    return {a.x / n, a.y / n, a.z / n};
+}
 
-inline V3 qrot(Quat q, V3 v) { // v rotated by the unit quaternion q
+inline V3 qrot(Quat q, V3 v) {
     V3 u{q.x, q.y, q.z};
-    double s = q.w, duv = u.x * v.x + u.y * v.y + u.z * v.z, duu = u.x * u.x + u.y * u.y + u.z * u.z;
-    V3 c{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    double s = q.w, duv = dot(u, v), duu = dot(u, u);
+    V3 c = cross(u, v);
     return {2 * duv * u.x + (s * s - duu) * v.x + 2 * s * c.x, 2 * duv * u.y + (s * s - duu) * v.y + 2 * s * c.y,
             2 * duv * u.z + (s * s - duu) * v.z + 2 * s * c.z};
 }
 inline Quat conj(Quat q) { return {-q.x, -q.y, -q.z, q.w}; }
-inline V3 target_point(const Target &t, double d) { // the target at distance d from the origin
+inline V3 target_point(const Target &t, double d) {
     return {d * sin(t.yaw * kDeg) * cos(t.pitch * kDeg), d * sin(t.pitch * kDeg),
             -d * cos(t.yaw * kDeg) * cos(t.pitch * kDeg)};
 }
 inline double yaw_of(V3 d) { return atan2(d.x, -d.z) / kDeg; }
 inline double pitch_of(V3 d) { return atan2(d.y, sqrt(d.x * d.x + d.z * d.z)) / kDeg; }
 
-// How far a gaze ray (from origin, oriented by q, looking along -z) points beside the target at distance d,
-// in degrees: h > 0 right of it, v > 0 above it.
-inline void gaze_error(Quat q, V3 origin, const Target &t, double d, double &h, double &v) {
-    V3 g = qrot(q, {0, 0, -1}), to = target_point(t, d) - origin;
+// Gaze angular error (deg) vs target at distance d: h > 0 right, v > 0 above.
+inline void gaze_error(V3 g, V3 origin, const Target &t, double d, double &h, double &v) {
+    const V3 to = target_point(t, d) - origin;
     h = yaw_of(g) - yaw_of(to);
     v = pitch_of(g) - pitch_of(to);
 }

@@ -1,4 +1,3 @@
-// The panel image as a Vulkan texture for the SteamVR overlay.
 #pragma once
 
 #include <vulkan/vulkan.h>
@@ -7,8 +6,8 @@
 #include <cstdint>
 #include <vector>
 
-// The panel image as a Vulkan texture: SetOverlayRaw blinks on every update. The client library copies the image
-// during SetOverlayTexture, on our queue, so one image is enough.
+// Vulkan overlay texture: avoids SetOverlayRaw flicker. OpenVR copies on our queue during SetOverlayTexture, so one
+// image suffices.
 struct VkPanel {
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
@@ -21,8 +20,9 @@ struct VkPanel {
     VkFence fence = VK_NULL_HANDLE;
     void *map = nullptr;
     bool first = true;
-    bool init(); // false if Vulkan is not usable: use SetOverlayRaw instead
-    void upload(const std::vector<unsigned char> &px, vr::VROverlayHandle_t h); // kTex x kTex RGBA to the overlay
+    bool init();
+    void upload(const std::vector<unsigned char> &px, vr::VROverlayHandle_t h);
+
   private:
     [[nodiscard]] uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want) const;
 };

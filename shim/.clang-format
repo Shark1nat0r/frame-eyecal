@@ -1,0 +1,3 @@
+# Compact C layout
+DisableFormat: true
+SortIncludes: Never

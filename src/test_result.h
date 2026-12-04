@@ -1,31 +1,58 @@
-// The outcome of an accuracy test, its text form, and the results file.
 #pragma once
 
+#include <array>
 #include <string>
 
+// 3x3 directions, row-major (top-left to bottom-right)
+inline constexpr int kGrid = 9;
+
 struct TestResult {
-    double when = 0, acc = 0, prec = 0, bh = 0, bv = 0, valid = 0, worst = 0, per[9] = {};
-    int drop_l = 0, drop_r = 0, unsure = 0; // unsure: bit k = position k's two looks disagreed
-    std::string app_ver, et_ver; // versions of this app and of the eye tracker the test ran with ("" = not recorded)
+    double when = 0, acc = 0, prec = 0, bh = 0, bv = 0;
+    double grid[kGrid] = {-1, -1, -1, -1, -1, -1, -1, -1, -1}; // deg per direction, -1 = no data
+    double dark = -1, bright = -1; // deg at 5 key points, -1 = no data
+    double delay = -1; // ms gaze pursuit lag, -1 = no data
+    int forced = 0; // dots recorded by timeout without gaze at rest (excluded from acc)
+    int drop_l = 0, drop_r = 0; // per-eye tracker dropouts
+    std::string app_ver, et_ver;
 };
 
-// The measures of a test as text, in the same form in the scene's "result" message and in results.txt
+// Space-separated key=value IPC format; read_measures ignores unknown keys and requires acc.
 std::string measures_str(const TestResult &x);
-const char *read_measures(const char *s, TestResult &x); // returns the text after them, nullptr if incomplete
+bool read_measures(const char *s, TestResult &x);
 
-// results.txt: the newest test per condition [inserts][calibrated], and the lens inserts setting.
-// A missing or unreadable file leaves res and inserts as they are.
-void load_results(const std::string &path, TestResult (&res)[2][2], bool &inserts);
-bool save_results(const std::string &path, const TestResult (&res)[2][2], bool inserts);
+inline constexpr int kStockTracker = 0, kCustomTracker = 1;
+// Newest calibrated test per [tracker][inserts]
+using Results = std::array<std::array<TestResult, 2>, 2>;
 
-// An accuracy as the screens show it, in degrees without the unit: "%.1f"
+// tests.json v1: omits "tracker" for stock (back-compat), skips old "calibrated":false entries, null = no data.
+void load_results(const std::string &path, Results &res, bool &inserts);
+bool save_results(const std::string &path, const Results &res, bool inserts);
+// Migrates lens inserts flag from legacy <=v1.0.1 results.txt; rest of file is incompatible.
+void load_old_inserts(const std::string &path, bool &inserts);
+
 std::string acc_str(double acc);
 
-// How much better after is than before, in degrees, from the accuracies rounded to 0.1° as the screens show them,
-// so the difference always matches the two numbers next to it. > 0: better.
+// Improvement (deg, >0 better) from 0.1°-rounded display values so diff matches displayed numbers.
 double shown_change(double before, double after);
 
-// Which condition a test made now counts as, as an index inserts * 2 + calibrated; -1 if it fits no clean one.
-// "Not calibrated" needs no accepted click at all since SteamVR started, "calibrated" a full calibration (kTrackerKeeps
-// clicks) made with the current lenses.
-int condition_slot(bool log_seen, int accepts_since_start, bool cal_stale, bool inserts);
+// Why a test doesn't count (NONE: it does). Decided once when a test ends and shown with that test.
+enum class NotCounted {
+    NONE,
+    OTHER, // another app's eye tracker
+    NO_LOG,
+    PARTIAL,
+    STALE_BARE, // calibrated without inserts, now set to inserts
+    STALE_INSERTS, // calibrated with inserts, now set to none
+    CUSTOM_LOADING,
+    CUSTOM_UNCAL,
+    CUSTOM_FAILED,
+    CUSTOM_CAL_LOADING
+};
+// Stock tracker auto-calibrates in background, so a test only counts after a full calibration (kTrackerKeeps
+// clicks) with current lenses. inserts: the current lens setting.
+NotCounted stock_not_counted(bool log_seen, int accepts_since_start, bool cal_stale, bool inserts);
+inline bool fixed_by_calibrating(NotCounted r) {
+    return r == NotCounted::PARTIAL || r == NotCounted::STALE_BARE || r == NotCounted::STALE_INSERTS;
+}
+// Before a test: "This test won't be saved because ...". After it (after=true): "Not saved: ...". "" for NONE.
+std::string not_counted_text(NotCounted r, bool after);

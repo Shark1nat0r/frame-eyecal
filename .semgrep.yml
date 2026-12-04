@@ -1,4 +1,3 @@
-# Project rules for the C++ sources; the registry rulesets in tools/lint.sh cover the workflow, Containerfile and secrets.
 rules:
   - id: unbounded-string-copy
     languages: [cpp]

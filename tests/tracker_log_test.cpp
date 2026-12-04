@@ -1,5 +1,3 @@
-// The log lines below follow the parts of the eye tracker's log that the app reads (SteamVR 2.18).
-#include <stdlib.h> // NOLINT(modernize-deprecated-headers): mkstemp is POSIX, declared only there
 #include <cstdio>
 #include <string>
 #include <unistd.h>
@@ -28,7 +26,15 @@ TEST(parse_reject_reasons) {
     CHECK(parse_tracker_line("Reject usercal: Click too slow (0.61 s)").reject == Reject::SLOW);
     CHECK(parse_tracker_line("Reject usercal: Fixation lost").reject == Reject::EYES);
     CHECK(parse_tracker_line("Reject usercal: Click down/up moved 3 px").reject == Reject::POINTER);
-    CHECK(parse_tracker_line("Reject usercal: Next interaction not mouse-up").reject == Reject::OTHER);
+    CHECK(parse_tracker_line("Reject usercal: Unexpected event 999").reject == Reject::OTHER);
+    CHECK(parse_tracker_line("Reject usercal: Interaction too far in future").reject == Reject::OTHER);
+    CHECK(parse_tracker_line(
+              "Usercal click rejected: L uncertain (sigma 3.2), R too far (raw 24.1, corrected 22.0) (deg)")
+              .reject == Reject::OTHER);
+    CHECK(parse_tracker_line("Usercal click rejected: non-finite target or time").reject == Reject::OTHER);
+    auto acc_detail = parse_tracker_line("Usercal click accepted: L used (raw 2.9, corrected 0.9, sigma 1.1), R used "
+                                         "(raw 4.3, corrected 2.1, sigma 1.2) (deg)");
+    CHECK(!acc_detail.accept && acc_detail.reject == Reject::NONE);
     CHECK(parse_tracker_line("usercal state ok").reject == Reject::NONE);
 }
 
@@ -38,6 +44,9 @@ TEST(parse_framerate_and_dropouts) {
     auto l = parse_tracker_line("UKF L: Large dt 0.25");
     CHECK(l.drop_l && !l.drop_r);
     CHECK(parse_tracker_line("UKF R: Large dt 0.25").drop_r);
+    auto real =
+        parse_tracker_line("Mon Nov 09 2026 23:08:34.524376 [Info] - CEyePoseUKF R: Large dt 0.666638 > 0.400000");
+    CHECK(real.drop_r && !real.drop_l);
 }
 
 static void append(const std::string &path, const char *text) {
@@ -49,9 +58,7 @@ static void append(const std::string &path, const char *text) {
 }
 
 TEST(tracker_log_follows_the_file) {
-    char p[] = "/tmp/frame-eyecal-log-XXXXXX";
-    close(mkstemp(p));
-    std::string path = p;
+    const std::string path = temp_path();
     append(path, "old line\n");
     TrackerLog log(path);
     log.skip();
@@ -64,11 +71,7 @@ TEST(tracker_log_follows_the_file) {
     auto b = log.poll();
     CHECK(b.size() == 2 && b[0] == "two" && b[1] == "three");
 
-    FILE *f = fopen(path.c_str(), "w"); // rewritten from the start (the tracker restarted)
-    CHECK(f != nullptr);
-    if (!f) return;
-    fputs("new\n", f);
-    fclose(f);
+    write_file(path, "new\n");
     auto c = log.poll();
     CHECK(c.size() == 1 && c[0] == "new");
     unlink(path.c_str());
@@ -84,6 +87,6 @@ TEST(keep_click_drops_the_oldest_beyond_what_the_tracker_keeps) {
     std::vector<int> kept;
     for (int k = 0; k < kTrackerKeeps; k++) CHECK(keep_click(kept, k) == -1);
     CHECK(kept.size() == static_cast<size_t>(kTrackerKeeps) && kept.front() == 0);
-    CHECK(keep_click(kept, -1) == 0); // an extra accepted click pushes out the first calibration click
+    CHECK(keep_click(kept, -1) == 0);
     CHECK(kept.size() == static_cast<size_t>(kTrackerKeeps) && kept.front() == 1 && kept.back() == -1);
 }

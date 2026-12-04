@@ -1,6 +1,4 @@
-# Version updates for the CI tooling, none of which is shipped to the Steam Frame. Dependabot's vulnerability
-# alerts stay off on purpose: the release bundles no third-party libraries (see the shipped-deps job in
-# .github/workflows/build.yml).
+# CI tooling only (not shipped to headset); 7-day cooldown guards against compromised releases.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -8,13 +6,13 @@ updates:
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7 # new releases wait a week, so a malicious or broken one is likely pulled before it reaches us
+      default-days: 7
   - package-ecosystem: pip
     directory: /
     schedule:
       interval: weekly
     cooldown:
-      default-days: 7 # new releases wait a week, so a malicious or broken one is likely pulled before it reaches us
+      default-days: 7
     groups:
       lint-tools:
         patterns: ['*']

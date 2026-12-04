@@ -1,11 +1,11 @@
 #!/bin/sh
-# Install or update Frame-EyeCal (in the SteamVR dashboard's + list), for the current user only:
-#   curl -fsSL https://raw.githubusercontent.com/Shark1nat0r/frame-eyecal/main/install.sh | sh
-# An update replaces the installed version completely; test results are kept.
-# Remove it with ~/.local/lib/frame-eyecal/uninstall.sh
 set -eu
 
 main() {
+    [ "$(id -un)" = steamos ] || {
+        echo "running this script with sudo or a different user than steamos is not supported" >&2
+        exit 1
+    }
     repo=${FRAME_EYECAL_REPO:-Shark1nat0r/frame-eyecal}
     lib="$HOME/.local/lib/frame-eyecal"
     apps="$HOME/.local/share/applications"
@@ -17,21 +17,26 @@ main() {
 
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    # The release's SHA-256 sum comes from the same release: it catches a broken or cut-off download. Who built
-    # the release can be checked with: gh attestation verify frame-eyecal.tar.gz --repo $repo
     if [ -n "${FRAME_EYECAL_TARBALL:-}" ]; then
         cp "$FRAME_EYECAL_TARBALL" "$tmp/release.tar.gz"
         [ ! -f "$FRAME_EYECAL_TARBALL.sha256" ] || cp "$FRAME_EYECAL_TARBALL.sha256" "$tmp/release.tar.gz.sha256"
     else
         url="https://github.com/$repo/releases/latest/download/frame-eyecal.tar.gz"
-        curl -fsSL -o "$tmp/release.tar.gz" "$url"
-        curl -fsSL -o "$tmp/release.tar.gz.sha256" "$url.sha256" 2>/dev/null || rm -f "$tmp/release.tar.gz.sha256"
+        curl -fsSL --connect-timeout 15 --max-time 90 -o "$tmp/release.tar.gz" "$url"
+        # Only a release without a checksum file (404) installs unchecked; any other failure stops here.
+        code=$(curl -sSL --connect-timeout 15 --max-time 30 -o "$tmp/release.tar.gz.sha256" -w '%{http_code}' "$url.sha256" 2>/dev/null) || code=error
+        if [ "$code" = 404 ]; then
+            rm -f "$tmp/release.tar.gz.sha256"
+        elif [ "$code" != 200 ]; then
+            echo "Could not download the checksum (HTTP $code). Nothing was changed. Try again." >&2
+            exit 1
+        fi
     fi
     if [ -f "$tmp/release.tar.gz.sha256" ]; then
         want=$(cut -d' ' -f1 "$tmp/release.tar.gz.sha256")
         have=$(sha256sum "$tmp/release.tar.gz" | cut -d' ' -f1)
         [ "$want" = "$have" ] || {
-            echo "checksum mismatch: the download is damaged, nothing was changed. Try again." >&2
+            echo "The download was damaged. Nothing was changed. Try again." >&2
             exit 1
         }
     else
@@ -39,13 +44,18 @@ main() {
     fi
     tar -xzf "$tmp/release.tar.gz" -C "$tmp"
     [ -x "$tmp/frame-eyecal/frame-eyecal" ] || {
-        echo "downloaded release is incomplete" >&2
+        echo "The download was incomplete. Nothing was changed. Try again." >&2
         exit 1
     }
     old=$(cat "$lib/VERSION" 2>/dev/null || true)
 
+    # Stop the tracker service's watch loop before $lib changes under it; started again below.
+    tracker_on=0
+    if systemctl --user is-enabled frame-eyecal-tracker.service >/dev/null 2>&1; then
+        tracker_on=1
+        systemctl --user stop frame-eyecal-tracker.service 2>/dev/null || true
+    fi
     systemctl --user stop frame-eyecal 2>/dev/null || true
-    # Swap the whole folder, so nothing from an older version stays behind
     mkdir -p "${lib%/*}" "$apps"
     rm -rf "$lib.new"
     cp -r "$tmp/frame-eyecal" "$lib.new"
@@ -53,10 +63,9 @@ main() {
     mv "$lib.new" "$lib"
     mkdir -p "$icons/scalable/apps"
     cp "$lib/frame-eyecal.svg" "$icons/scalable/apps/frame-eyecal.svg"
-    # A running Steam (GTK) rescans an icon theme only when the theme folder itself changes, not its subfolders
+    # GTK rescans icon themes only when the top folder's mtime changes.
     touch "$icons"
-    # Started as a transient systemd user unit, so a second start while it runs does nothing.
-    # Its output: journalctl --user -u frame-eyecal
+    # Transient unit prevents duplicate instances.
     cat >"$apps/frame-eyecal.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
@@ -70,6 +79,17 @@ OnlyShowIn=gamescope;
 DESKTOP
     update-desktop-database "$apps" >/dev/null 2>&1 || true
     kbuildsycoca6 --noincremental >/dev/null 2>&1 || true
+
+    if [ -f "$lib/frame-eyecal-tracker.service" ]; then
+        units="$HOME/.config/systemd/user"
+        mkdir -p "$units"
+        cp "$lib/frame-eyecal-tracker.service" "$units/"
+        systemctl --user daemon-reload 2>/dev/null || true
+        if [ "$tracker_on" = 1 ]; then
+            echo "Custom eye tracker: $("$lib/frame-eyecal-tracker.sh" restart 2>&1 | tail -n 1)"
+            systemctl --user start frame-eyecal-tracker.service 2>/dev/null || true
+        fi
+    fi
 
     new=$(cat "$lib/VERSION")
     if [ -n "$old" ] && [ "$old" != "$new" ]; then

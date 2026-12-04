@@ -25,7 +25,7 @@ std::vector<std::string> TrackerLog::poll() {
     if (ftell(f) < pos) {
         pos = 0;
         part.clear();
-    } // rewritten
+    } // log truncated/rewritten
     fseek(f, pos, SEEK_SET);
     char b[8192];
     for (size_t n = 0; (n = fread(b, 1, sizeof b, f)) > 0;) part.append(b, n);
@@ -34,7 +34,6 @@ std::vector<std::string> TrackerLog::poll() {
     return out;
 }
 
-// The text after key in l, nullptr if l does not have it
 static const char *after(const std::string &l, const char *key) {
     size_t p = l.find(key);
     return p == std::string::npos ? nullptr : l.c_str() + p + strlen(key);
@@ -44,8 +43,10 @@ TrackerLine parse_tracker_line(const std::string &l) {
     TrackerLine r;
     if (size_t sp = l.find(" startup with PID"); sp != std::string::npos) {
         r.startup = true;
-        size_t v = l.rfind("eyetracking ", sp);
-        if (v != std::string::npos) r.version = l.substr(v + 12, sp - v - 12);
+        static constexpr char kPrefix[] = "eyetracking ";
+        constexpr size_t kLen = sizeof kPrefix - 1;
+        const size_t v = l.rfind(kPrefix, sp);
+        if (v != std::string::npos) r.version = l.substr(v + kLen, sp - v - kLen);
     }
     if (const char *fr = after(l, "Set framerate ")) r.fps = atof(fr);
     if (l.find("Accept usercal") != std::string::npos) {
@@ -59,6 +60,7 @@ TrackerLine parse_tracker_line(const std::string &l) {
         else if (starts("Click down/up")) r.reject = Reject::POINTER;
         else r.reject = Reject::OTHER;
     }
+    if (after(l, "Usercal click rejected: ")) r.reject = Reject::OTHER;
     r.drop_l = l.find("UKF L: Large dt") != std::string::npos;
     r.drop_r = l.find("UKF R: Large dt") != std::string::npos;
     return r;

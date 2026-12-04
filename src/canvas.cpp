@@ -7,12 +7,13 @@
 #include <png.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <unordered_map>
+#include <vector>
 
 #include "common.h"
 
-// Text: the system's Noto Sans through FreeType. Size s: capital letters are 7*s pixels high.
 static FT_Face g_face;
 bool font_init() {
     FT_Library lib = nullptr;
@@ -22,14 +23,14 @@ bool font_init() {
         if (!FT_New_Face(lib, p, 0, &g_face)) return true;
     return false;
 }
-static void font_size(int s) { // setting the size, even to the same one, makes FreeType redo the font's setup
+static void font_size(int s) { // FT_Set_Pixel_Sizes re-runs setup even if unchanged
     static int cur = 0;
     if (s != cur) {
         FT_Set_Pixel_Sizes(g_face, 0, 10 * s);
         cur = s;
     }
 }
-static int advance(uint32_t cp, int s) { // a glyph's advance in pixels at size s, cached
+static int advance(uint32_t cp, int s) {
     static std::unordered_map<uint64_t, int> cache;
     auto [it, fresh] = cache.try_emplace(static_cast<uint64_t>(s) << 32 | cp, 0);
     if (fresh) {
@@ -48,6 +49,75 @@ void Canvas::fill(int x0, int y0, int x1, int y1, Col c, unsigned char a) {
             p[2] = c.b;
             p[3] = a;
         }
+}
+
+static double corner_dist(int p, int p0, int p1, double r) {
+    const double mid = p + 0.5;
+    if (mid < p0 + r) return p0 + r - mid;
+    if (mid > p1 - r) return mid - (p1 - r);
+    return 0.0;
+}
+
+static void blend_px(unsigned char *p, Col c, unsigned char a, double cov) {
+    const int al = static_cast<int>(std::lround(cov * 255.0));
+    const auto ca = static_cast<unsigned char>(std::lround(cov * a));
+    if (p[3] == 0) {
+        p[0] = c.r;
+        p[1] = c.g;
+        p[2] = c.b;
+        p[3] = ca;
+        return;
+    }
+    p[0] = static_cast<unsigned char>((p[0] * (255 - al) + c.r * al) / 255);
+    p[1] = static_cast<unsigned char>((p[1] * (255 - al) + c.g * al) / 255);
+    p[2] = static_cast<unsigned char>((p[2] * (255 - al) + c.b * al) / 255);
+    p[3] = std::max(p[3], ca);
+}
+
+// Clamped as fill_round uses it.
+static int round_radius(int x0, int y0, int x1, int y1, int r) {
+    return std::clamp(r, 0, std::min(x1 - x0, y1 - y0) / 2);
+}
+
+// The four r x r corner squares of a rounded rect, anti-aliased; outside them corner_dist is 0 on one axis.
+static void round_corners(std::vector<unsigned char> &px, int x0, int y0, int x1, int y1, int r, Col c,
+                          unsigned char a) {
+    const double rf = r;
+    for (const int cy : {y0, y1 - r})
+        for (int y = std::max(cy, 0); y < std::min(cy + r, kTex); y++) {
+            const double dy = corner_dist(y, y0, y1, rf);
+            for (const int cx : {x0, x1 - r})
+                for (int x = std::max(cx, 0); x < std::min(cx + r, kTex); x++) {
+                    const double d = std::hypot(corner_dist(x, x0, x1, rf), dy) - rf;
+                    if (d < 0.5)
+                        blend_px(&px[(static_cast<size_t>(y) * kTex + x) * 4], c, a, std::clamp(0.5 - d, 0.0, 1.0));
+                }
+        }
+}
+
+void Canvas::fill_round(int x0, int y0, int x1, int y1, int r, Col c, unsigned char a) {
+    if (x0 >= x1 || y0 >= y1) return;
+    r = round_radius(x0, y0, x1, y1, r);
+    fill(x0, y0 + r, x1, y1 - r, c, a);
+    fill(x0 + r, y0, x1 - r, y0 + r, c, a);
+    fill(x0 + r, y1 - r, x1 - r, y1, c, a);
+    if (r > 0) round_corners(px, x0, y0, x1, y1, r, c, a);
+}
+
+void Canvas::outline_round(int x0, int y0, int x1, int y1, int r, int t, Col edge, Col inner) {
+    const int ix0 = x0 + t, iy0 = y0 + t, ix1 = x1 - t, iy1 = y1 - t, ir = std::max(0, r - t);
+    const int ro = x0 < x1 && y0 < y1 ? round_radius(x0, y0, x1, y1, r) : 0;
+    // The edge ring alone, when the inner shape covers the rest: its straight part is the outer one moved in by t.
+    if (t > 0 && ix0 < ix1 && iy0 < iy1 && round_radius(ix0, iy0, ix1, iy1, ir) == std::max(0, ro - t)) {
+        fill(x0 + ro, y0, x1 - ro, iy0, edge);
+        fill(x0 + ro, iy1, x1 - ro, y1, edge);
+        fill(x0, y0 + ro, ix0, y1 - ro, edge);
+        fill(ix1, y0 + ro, x1, y1 - ro, edge);
+        if (ro > 0) round_corners(px, x0, y0, x1, y1, ro, edge, 255);
+    } else {
+        fill_round(x0, y0, x1, y1, r, edge);
+    }
+    fill_round(ix0, iy0, ix1, iy1, ir, inner);
 }
 
 int Canvas::width(const std::string &t, int s) {
@@ -80,7 +150,7 @@ void Canvas::text(const std::string &t, int x, int y, int s, Col c, bool centre)
 int Canvas::para(const std::string &t, int y, int s, Col c, int margin, int x0) {
     if (x0 < 0) x0 = margin;
     std::string line, word;
-    int lw = 0; // width of line
+    int lw = 0;
     auto flush = [&] {
         text(line, x0, y, s, c, false);
         y += 13 * s;
@@ -109,27 +179,40 @@ int Canvas::para(const std::string &t, int y, int s, Col c, int margin, int x0) 
 }
 
 void Canvas::button(const Button &b, bool hover) {
-    const Col dark{30, 30, 30};
+    const Col dark{26, 26, 28};
+    const int w = b.x1 - b.x0, h = b.y1 - b.y0;
+    const int r = (w == h && w <= 56) ? w / 2 : 12;
     Col tc = kText;
     switch (b.kind) {
     case Kind::PRIMARY:
-        fill(b.x0, b.y0, b.x1, b.y1, hover ? Col{250, 228, 80} : kYellow);
+        fill_round(b.x0, b.y0, b.x1, b.y1, r, hover ? Col{250, 228, 80} : kYellow);
         tc = dark;
         break;
     case Kind::SELECTED:
-        fill(b.x0, b.y0, b.x1, b.y1, {205, 205, 210});
+        fill_round(b.x0, b.y0, b.x1, b.y1, r, {212, 214, 220});
         tc = dark;
         break;
-    case Kind::NORMAL: fill(b.x0, b.y0, b.x1, b.y1, hover ? kHover : kButton); break;
-    case Kind::QUIET:
-    case Kind::DANGER: { // outline only
-        const bool danger = b.kind == Kind::DANGER;
-        const Col hovered = danger ? Col{125, 65, 60} : kHover, edge = danger ? kBad : kButton;
-        fill(b.x0, b.y0, b.x1, b.y1, hover ? hovered : edge);
-        if (!hover) fill(b.x0 + 3, b.y0 + 3, b.x1 - 3, b.y1 - 3, {40, 40, 43});
-        if (danger && !hover) tc = kBad;
+    case Kind::NORMAL: fill_round(b.x0, b.y0, b.x1, b.y1, r, hover ? kHover : kButton); break;
+    case Kind::ACTIVE:
+        outline_round(b.x0, b.y0, b.x1, b.y1, r, 2, kGood, {44, 72, 50});
+        tc = kGood;
         break;
-    }
+    case Kind::QUIET:
+        if (hover) fill_round(b.x0, b.y0, b.x1, b.y1, r, {80, 82, 90});
+        else outline_round(b.x0, b.y0, b.x1, b.y1, r, 2, {76, 78, 86}, {48, 49, 54});
+        break;
+    case Kind::DANGER:
+        if (hover) {
+            fill_round(b.x0, b.y0, b.x1, b.y1, r, {140, 62, 58});
+        } else {
+            outline_round(b.x0, b.y0, b.x1, b.y1, r, 2, kBad, {58, 40, 40});
+            tc = kBad;
+        }
+        break;
+    case Kind::DISABLED:
+        outline_round(b.x0, b.y0, b.x1, b.y1, r, 2, {58, 58, 62}, {44, 44, 48});
+        tc = {100, 100, 106};
+        break;
     }
     text(b.label, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2 - 11, 3, tc);
 }

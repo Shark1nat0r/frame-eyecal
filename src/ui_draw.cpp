@@ -1,46 +1,90 @@
-// What the panel's screens look like.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <ctime>
 #include <initializer_list>
+#include <iterator>
 #include <string>
-#include <utility>
 #include <vector>
 
+#include "../shim/shim_proto.h"
 #include "canvas.h"
 #include "common.h"
+#include "playground.h"
 #include "targets.h"
 #include "test_result.h"
 #include "tracker_log.h"
+#include "tracker_switch.h"
 #include "ui.h"
+#include "update.h"
 
-static const char *kCond[2][2] = {{"No inserts, not calibrated", "No inserts, calibrated"},
-                                  {"Inserts, not calibrated", "Inserts, calibrated"}};
-static const int kMargin = 120; // text column of the reading screens: kMargin .. kTex - kMargin
-static const char kLooksDiffered[] = "Amber frame: your two looks differed. Test again.";
+namespace {
+const int kMargin = 120;
+const int kFooterY = kTex - 144;
+constexpr Col kDivider{70, 72, 78};
 
-static const char *rating(double acc) {
-    if (acc < 1.5) return "Excellent";
-    if (acc < 2.5) return "Good";
-    if (acc < 4) return "Fair";
-    return "Poor";
+// Ordered best-first by upper degree limit; band: 0=good, 1=fair, 2=poor.
+struct Rating {
+    double limit;
+    const char *name, *hint;
+    int band;
+};
+const Rating kRatings[] = {
+    {1.5, "Excellent", "Less than a thumb's width at arm's length", 0},
+    {2.5, "Good", "About a thumb's width at arm's length", 0},
+    {4, "Fair", "About two thumbs wide at arm's length", 1},
+    {INFINITY, "Poor", "Calibrating or seating the headset better can help", 2},
+};
+const Col kBandText[3] = {kGood, kWarn, kBad}, kBandBg[3] = {{60, 110, 70}, {125, 105, 55}, {125, 65, 60}};
+const Rating &rating_of(double acc) {
+    for (const Rating &r : kRatings)
+        if (acc < r.limit) return r;
+    return kRatings[std::size(kRatings) - 1]; // NaN
 }
-static int band(double acc) { // 0 good, 1 fair, 2 poor
-    if (acc < 2.5) return 0;
-    if (acc < 4) return 1;
-    return 2;
-}
-static Col rating_col(double acc) {
-    const Col c[3] = {kGood, kWarn, kBad};
-    return c[band(acc)];
-}
-static std::string eyes_lost(int l, int r) { // the tracker's per-eye dropouts, in words
+const char *rating(double acc) { return rating_of(acc).name; }
+int band(double acc) { return rating_of(acc).band; }
+Col rating_col(double acc) { return kBandText[band(acc)]; }
+std::string eyes_lost(int l, int r) {
     if (!l && !r) return "never";
-    if (!l || !r) return fmt("%s eye %d×", l ? "left" : "right", l ? l : r);
-    return fmt("left eye %d×, right eye %d×", l, r);
+    if (!l || !r) return fmt("%s %d×", l ? "left" : "right", l ? l : r);
+    return fmt("L %d×, R %d×", l, r);
 }
-static std::string change(double d) { return acc_str(fabs(d)) + "° " + (d >= 0 ? "better" : "worse"); } // d > 0: better
-static std::string join(const std::vector<std::string> &v) { // a, b and c
+// The test's detail rows: label and its explanation on the terms screen.
+struct Detail {
+    const char *label, *help;
+};
+struct DetailCell {
+    std::string text;
+    Col col;
+};
+const Detail kDetails[5] = {
+    {"Wobble", "How much your gaze jitters while looking still."},
+    {"Shift", "Consistent offset in one direction across the view."},
+    {"Delay", "How long (ms) your gaze lags behind a moving dot."},
+    {"Skipped", "Dots where your gaze didn't settle in time."},
+    {"Eye lost", "Times the tracker briefly lost sight of an eye."},
+};
+// total_loss: "Eye lost" as one count (compare columns) instead of per eye.
+std::array<DetailCell, 5> detail_rows(const TestResult &r, bool total_loss) {
+    const int lost = r.drop_l + r.drop_r;
+    return {{
+        {std::isnan(r.prec) ? std::string("-") : fmt("%.1f°", r.prec), kText},
+        {fmt("%.1f°", hypot(r.bh, r.bv)), kText},
+        {r.delay < 0 ? std::string("-") : fmt("%.0f ms", r.delay), kText},
+        {r.forced ? fmt("%d dot%s", r.forced, r.forced == 1 ? "" : "s") : "none", r.forced ? kWarn : kText},
+        {total_loss && lost ? fmt("%d×", lost) : eyes_lost(r.drop_l, r.drop_r), lost ? kWarn : kText},
+    }};
+}
+bool same_acc(double d) { return fabs(d) < 0.05; }
+std::string change(double d) { // d > 0: better
+    if (same_acc(d)) return "Same";
+    return acc_str(fabs(d)) + "° " + (d > 0 ? "better" : "worse");
+}
+Col change_col(double d) {
+    if (same_acc(d)) return kDim;
+    return d > 0 ? kGood : kWarn;
+}
+std::string join(const std::vector<std::string> &v) {
     std::string s;
     for (size_t j = 0; j < v.size(); j++) {
         if (j > 0) s += j + 1 == v.size() ? " and " : ", ";
@@ -48,26 +92,69 @@ static std::string join(const std::vector<std::string> &v) { // a, b and c
     }
     return s;
 }
-
-// 3x3 errors, laid out like the targets; text size s
-static void grid(Canvas &c, const double *per, int unsure, int x0, int y0, int w, int hgt, int s) {
-    const Col band_bg[3] = {{60, 110, 70}, {125, 105, 55}, {125, 65, 60}};
-    for (int k = 0; k < 9; k++) {
-        const int col = 1 + static_cast<int>(kTargets[k].yaw / 15), row = 1 - static_cast<int>(kTargets[k].pitch / 10);
-        const int cx0 = x0 + col * (w + 6), cy0 = y0 + row * (hgt + 6);
-        const double v = per[k];
-        const Col bgc = v < 0 ? Col{70, 70, 74} : band_bg[band(v)];
-        c.fill(cx0, cy0, cx0 + w, cy0 + hgt, bgc);
-        if (unsure >> k & 1) { // the two looks at this position disagreed: amber frame
-            c.fill(cx0, cy0, cx0 + w, cy0 + hgt, kWarn);
-            c.fill(cx0 + 4, cy0 + 4, cx0 + w - 4, cy0 + hgt - 4, bgc);
-        }
-        c.text(v < 0 ? "-" : fmt("%.1f°", v), cx0 + w / 2, cy0 + hgt / 2 - 7 * s / 2 - 1, s, kText);
-    }
+const char *friendly_shim_why(const char *why) {
+    const std::string s = why ? why : "";
+    if (s.find("no geoconf") != std::string::npos || s.find("not readable") != std::string::npos)
+        return "Calibration file is missing. Calibrate again.";
+    if (s.find("geoconf refused") != std::string::npos)
+        return "Saved calibration could not be loaded. Calibrate again.";
+    if (s.find("hook") != std::string::npos || s.find("eye-server.mmap") != std::string::npos)
+        return "Not compatible with this SteamVR tracker. Switch to Standard or update.";
+    return "Calibration could not be loaded. Calibrate again.";
 }
 
-void Ui::btn(int y, const std::string &id, const std::string &label, int x0, int x1, Kind k) {
-    buttons.push_back({x0, y, x1, y + 76, id, label, k});
+void cell(Canvas &c, double v, int x0, int y0, int w, int hgt, int s) {
+    c.fill_round(x0, y0, x0 + w, y0 + hgt, 6, v < 0 ? kButton : kBandBg[band(v)]);
+    c.text(v < 0 ? "-" : fmt("%.1f°", v), x0 + w / 2, y0 + hgt / 2 - 7 * s / 2 - 1, s, kText);
+}
+
+void grid(Canvas &c, const double *g, int x0, int y0, int w, int hgt, int s) {
+    for (int k = 0; k < kGrid; k++) cell(c, g[k], x0 + (k % 3) * (w + 6), y0 + (k / 3) * (hgt + 5), w, hgt, s);
+}
+
+// A setting row's label and optional sub-label, centred on a 76 px control row (compact: 68 px).
+void row_label(Canvas &c, int y, int x0, const char *label, const char *sub, bool compact = false) {
+    if (sub && sub[0]) {
+        c.text(label, x0, y + (compact ? 10 : 12), 3, kText, false);
+        c.text(sub, x0, y + (compact ? 42 : 48), 2, kDim, false);
+    } else {
+        c.text(label, x0, y + (compact ? 23 : 27), 3, kText, false);
+    }
+}
+struct InfoText {
+    const char *key, *title, *text;
+};
+const InfoText kInfo[] = {
+    {"lens", "Lens inserts",
+     "Prescription lens inserts can shift eye tracking. Set this to match your headset so results and custom "
+     "calibrations are kept separate for with and without inserts."},
+    {"stock", "Standard eye tracker",
+     "Built into SteamVR. It calibrates in the background from menus, head movement, and laser clicks, and resets when "
+     "SteamVR restarts. Calibrate in this app guides you through 7 laser clicks."},
+    {"custom", "Custom eye tracker",
+     "Valve's ML model still finds your pupils. Frame-EyeCal's own eye model and calibration work out where you "
+     "look. Saved across restarts. Uses about 7% of one CPU core more. Tested on one wearer only, so it may work "
+     "worse for you. Run Test accuracy to compare, and switch back any time."},
+    {"f90", "Always 90 fps",
+     "Keeps the eye cameras at 90 fps whenever you wear the headset. By default, SteamVR lowers them to 60 fps while "
+     "streaming (72 fps at 144 Hz) and 15 fps when idle. Foveated streaming updates faster with it on, using a bit "
+     "more battery."},
+    {"rc", "Auto recenter",
+     "If you put the headset on in a noticeably different position, a prompt asks you to look at a single dot for a "
+     "few seconds to realign your gaze. It waits until you leave any game, remembers that fit for next time, and never "
+     "asks if turned off."},
+};
+const InfoText *find_info(const std::string &key) {
+    for (const auto &i : kInfo)
+        if (key == i.key) return &i;
+    return nullptr;
+}
+} // namespace
+
+bool Ui::has_info(const std::string &key) { return find_info(key) != nullptr; }
+
+void Ui::btn(int y, const std::string &id, const std::string &label, int x0, int x1, Kind k, int h) {
+    buttons.push_back({x0, y, x1, y + h, id, label, k});
 }
 
 void Ui::two(const char *id1, const char *l1, Kind k1, const char *id2, const char *l2, Kind k2, int y) {
@@ -75,27 +162,38 @@ void Ui::two(const char *id1, const char *l1, Kind k1, const char *id2, const ch
     btn(y, id2, l2, kTex / 2 + 20, kTex - kMargin, k2);
 }
 
-void Ui::lens(Canvas &c, int y, int x0, int x1) { // the lens inserts switch: label left, No | Yes right
-    c.text("Lens inserts", x0, y + 27, 3, kText, false);
-    btn(y, "ins_no", "No", x1 - 240, x1 - 120, inserts ? Kind::QUIET : Kind::SELECTED);
-    btn(y, "ins_yes", "Yes", x1 - 120, x1, inserts ? Kind::SELECTED : Kind::QUIET);
+void Ui::three(const char *id1, const char *l1, Kind k1, const char *id2, const char *l2, Kind k2, const char *id3,
+               const char *l3) {
+    btn(kFooterY, id1, l1, 80, 352, k1);
+    btn(kFooterY, id2, l2, 376, 648, k2);
+    btn(kFooterY, id3, l3, 672, 944);
 }
 
-void Ui::saved_as(Canvas &c, int y, int x) const { // what a test made now counts as
-    const int s = slot_now();
-    if (s >= 0) c.text("Saved as: " + std::string(kCond[s / 2][s % 2]), x, y, 3, kDim, false);
-    else if (log_seen && pre_accepts == accepts_since_start)
-        c.para("Not saved: a click before the app opened counted as calibration. Restart SteamVR and open the "
-               "app with slow clicks, or calibrate.",
-               y, 3, kWarn, x);
-    else if (log_seen)
-        c.para("Not saved: partly calibrated. Restart SteamVR for a not-calibrated test, or calibrate.", y, 3, kWarn,
-               x);
+void Ui::terms_btn() { btn(20, "terms", "?", 936, 984, Kind::QUIET, 48); }
+
+void Ui::one(const char *id, const char *label, Kind k) { btn(kFooterY, id, label, kTex / 2 - 180, kTex / 2 + 180, k); }
+
+void Ui::toggle_row(Canvas &c, int y, int x0, int x1, const char *label, const char *sub, const char *key, bool on,
+                    const char *off_name, const char *on_name) {
+    row_label(c, y, x0, label, sub);
+    help_btn(x1 - 352, y + 14, key);
+    btn(y, fmt("%s_0", key), off_name, x1 - 284, x1 - 145, on ? Kind::QUIET : Kind::SELECTED);
+    btn(y, fmt("%s_1", key), on_name, x1 - 139, x1, on ? Kind::SELECTED : Kind::QUIET);
+}
+
+void Ui::lens(Canvas &c, int y, int x0, int x1) {
+    toggle_row(c, y, x0, x1, "Lens inserts", "Yes if you use prescription inserts", "lens", inserts, "No", "Yes");
+}
+
+void Ui::saved_as(Canvas &c, int y, int x) const {
+    const NotCounted r = count_reason();
+    if (r != NotCounted::NONE) c.para(not_counted_text(r, false), y, 3, kWarn, x);
+    else if (inserts) c.text("Counts as a test with lens inserts", x, y, 3, kDim, false);
 }
 
 Canvas Ui::draw(bool share) {
     Canvas c;
-    const Col bg{40, 40, 43};
+    const Col bg = kPanel;
     c.fill(0, 0, kTex, kTex, bg, 240);
     if (flash_on) {
         const int w = 10;
@@ -116,237 +214,246 @@ Canvas Ui::draw(bool share) {
     case Screen::HELP: draw_help(c); break;
     case Screen::TERMS: draw_terms(c); break;
     case Screen::MESSAGE: draw_message(c); break;
-    case Screen::TESTING: break; // the panel is hidden
+    case Screen::UPDATE: draw_update(c); break;
+    case Screen::PLAY_MENU: draw_play_menu(c); break;
+    case Screen::TRACKER: draw_tracker(c); break;
+    case Screen::INFO: draw_info(c); break;
+    case Screen::CCAL_INTRO: draw_ccal_intro(c); break;
+    case Screen::CCAL_DONE: draw_ccal_done(c); break;
+    case Screen::SETTINGS: draw_settings(c); break;
+    case Screen::PLAYING:
+    case Screen::CCALIBRATING:
+    case Screen::TESTING: break;
     }
-    for (const auto &b : buttons) c.button(b, b.id == hover);
+    for (size_t i = 0; i < buttons.size(); i++) c.button(buttons[i], static_cast<int>(i) == hover);
     return c;
 }
 
-Ui::MenuStatus Ui::menu_status() const { // the status, and the next step of the comparison
-    if (!log_seen) return {"Status unknown", "Eye tracker log not found", "", kDim};
-    if (accepts_since_start == 0) {
-        if (res[inserts][0].when == 0)
-            return {"Not calibrated", "Test now to measure it without calibration", "test", kText};
-        return {"Not calibrated", "Calibrate, then test again", "cal", kText};
+Ui::MenuStatus Ui::menu_status() const {
+    switch (tracker_now_state()) {
+    case TrackerState::OTHER:
+        return {"Another app's eye tracker is running", "Frame-EyeCal leaves it alone", "", kWarn};
+    case TrackerState::PAUSED:
+        return {"Custom tracker paused",
+                custom_why == kElsewhereWhy ? std::string("SteamVR in another folder (Standard is running)")
+                                            : fmt("Needs SteamVR %s (Standard is running)", kCustomSteamVR),
+                "tracker", kWarn};
+    case TrackerState::FAILED: return {"Could not switch eye tracker", sw_err, "tracker", kWarn};
+    case TrackerState::SWITCHING:
+    case TrackerState::STARTING: return {"Switching eye tracker...", "One moment", "", kDim};
+    case TrackerState::STANDARD:
+    case TrackerState::CUSTOM: break;
     }
-    if (cal_stale) return {"Calibrated with other lenses", "Calibrate again", "cal", kWarn};
-    if (slot_now() < 0)
-        return {fmt("Partly calibrated: %d of %d clicks", accepts_since_start, kTrackerKeeps),
-                pre_accepts == accepts_since_start ? "Clicks before the app opened counted. See Help."
-                                                   : fmt("Calibrate to fill all %d", kTrackerKeeps),
-                "cal", kWarn};
-    if (res[inserts][1].when == 0) return {"Calibrated", "Test now to see what calibration changed", "test", kGood};
-    return {"Calibrated",
-            res[1 - inserts][0].when == 0 ? "Lens inserts? Switch them, restart SteamVR"
-                                          : "Lasts until SteamVR restarts",
-            "compare", kGood};
+    auto last_test = [&](const TestResult &r) {
+        return fmt("Last test: off by %s° (%s)", acc_str(r.acc).c_str(), rating(r.acc));
+    };
+    if (custom_running()) {
+        const auto &r = res[kCustomTracker][inserts];
+        if (ccal_now().created == 0)
+            return {"Calibrate custom tracker", "About 35 seconds, just look at dots", "cal", kWarn};
+        if (live.status_ok && !live.st.cal_on && live.st.why[0])
+            return {"Custom calibration not active", friendly_shim_why(live.st.why), "cal", kWarn};
+        if (r.when < static_cast<double>(ccal_now().created))
+            return {"Calibrated", "Now test how well it works", "test", kGood};
+        return {"Calibrated", last_test(r), "", kGood};
+    }
+    if (!log_seen) return {"Status unknown", "Can't read the eye tracker log", "", kDim};
+    if (accepts_since_start < kTrackerKeeps) return {"Partly calibrated", "Calibrate to finish", "cal", kWarn};
+    if (cal_stale)
+        return inserts ? MenuStatus{"Calibrated without inserts", "Calibrate again with inserts", "cal", kWarn}
+                       : MenuStatus{"Calibrated with inserts", "Calibrate again without inserts", "cal", kWarn};
+    const auto &r = res[kStockTracker][inserts];
+    if (r.when == 0) return {"Calibrated", "Now test how well it works", "test", kGood};
+    return {"Calibrated", last_test(r), "compare", kGood};
 }
 
 void Ui::draw_menu(Canvas &c) {
-    c.text("Frame-EyeCal", kTex / 2, 60, 6, kText);
+    c.text("Frame-EyeCal", kTex / 2, 36, 5, kText);
     const MenuStatus m = menu_status();
-    c.text(m.status, kTex / 2, 160, 4, m.col);
-    c.text(m.next, kTex / 2, 225, 3, kDim);
-    lens(c, 290, 262, 762);
-    auto k = [&](const char *id) { return m.primary == id ? Kind::PRIMARY : Kind::NORMAL; };
-    btn(420, "test", "Test accuracy", 262, 762, k("test"));
-    btn(510, "cal", "Calibrate", 262, 762, k("cal"));
-    btn(600, "compare", "Compare results", 262, 762, k("compare"));
-    btn(740, "help", "Help", 262, 502, Kind::QUIET);
-    btn(740, "exit", "Exit", 522, 762, Kind::QUIET);
-    c.text(fmt("Display %d Hz", display_hz), 70, kTex - 70, 3, kDim, false);
-    c.text(fmt("Eye cameras %.0f fps", cam_fps), kTex / 2, kTex - 70, 3, cam_fps >= 60 ? kDim : kWarn);
-    c.text(version, kTex - 70 - Canvas::width(version, 3), kTex - 70, 3, kDim, false);
+    c.fill_round(112, 112, 912, 248, 14, {52, 53, 58});
+    c.fill_round(128, 130, 136, 230, 4, m.col);
+    c.text(m.status, 158, 136, 4, m.col, false);
+    c.para(m.next, 194, 3, kDim, kTex - 890, 158);
+    auto k = [&](const char *id, Kind other = Kind::NORMAL) { return m.primary == id ? Kind::PRIMARY : other; };
+    btn(278, "test", "Test accuracy", 162, 862, k("test"));
+    btn(370, "cal", "Calibrate", 162, 862, k("cal"));
+    btn(462, "compare", "Results", 162, 862, k("compare"));
+    btn(554, "play", "Try it out", 162, 862, k("play"));
+    btn(664, "settings", "Settings", 162, 382, k("settings", Kind::QUIET));
+    btn(664, "help", "Help", 402, 622, Kind::QUIET);
+    btn(664, "exit", "Exit", 642, 862, Kind::QUIET);
+    if (cam_fps >= 0 && cam_fps < 30)
+        c.text(fmt("Eye cameras are slow right now (%.0f fps)", cam_fps), kTex / 2, 780, 3, kWarn);
+    btn(880, "tracker", std::string("Tracker: ") + tracker_label() + "  ›", 162, 502, k("tracker", Kind::QUIET), 68);
+    btn(880, "settings", inserts ? "Lens inserts: Yes  ›" : "Lens inserts: No  ›", 522, 862, Kind::QUIET, 68);
 }
 
-void Ui::draw_intro(Canvas &c) { // before calibration or a test
+void Ui::draw_intro(Canvas &c) {
     const bool cal = screen == Screen::CAL_INTRO;
-    c.text(cal ? "Calibration" : "Accuracy Test", kTex / 2, 60, 6, kText);
-    int y = 200;
+    c.text(cal ? "Calibrate" : "Accuracy test", kTex / 2, 60, 6, kText);
+    int y = 210;
     if (cal) {
         y = c.para("1.  Point the laser at the yellow square", y, 4, kText, kMargin);
-        y = c.para("2.  Look at the laser dot", y + 14, 4, kText, kMargin);
-        y = c.para("3.  Tap the trigger, keep still", y + 14, 4, kText, kMargin);
-        c.para("About a minute. The panel moves with your head.", y + 30, 3, kDim, kMargin);
-    } else {
-        y = c.para("Look at the dot in the square. It turns green while it measures, then moves on.", y, 4, kText,
-                   kMargin);
-        c.para("9 points, each twice, about 45 seconds, no clicking. The panel hides until the test is done.", y + 30,
-               3, kDim, kMargin);
+        y = c.para("2.  Look at the black dot in its center", y + 18, 4, kText, kMargin);
+        y = c.para("3.  Tap the trigger and hold still", y + 18, 4, kText, kMargin);
+        c.para(fmt("%d squares, about a minute. Resets when SteamVR restarts.", kCalPositions), y + 36, 3, kDim,
+               kMargin);
+        two("cal_start", "Start", Kind::PRIMARY, "menu", "Back", Kind::NORMAL);
+        return;
     }
-    // the setting that labels the results, where it matters
-    c.fill(kMargin, 490, kTex - kMargin, 492, {70, 70, 74});
-    lens(c, 515, kMargin, kTex - kMargin);
-    if (!cal) saved_as(c, 625, kMargin);
-    else if (accepts_since_start > 0 && log_seen)
-        c.para(fmt("Replaces the %d click%s the tracker has now.", std::min(accepts_since_start, kTrackerKeeps),
-                   accepts_since_start == 1 ? "" : "s"),
-               625, 3, kDim, kMargin);
-    two(cal ? "cal_start" : "test_start", "Start", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+    y = c.para("Look at each dot until it moves on.", y, 4, kText, kMargin);
+    y = c.para("Follow it when it moves in a circle. About 45 seconds, no clicking.", y + 26, 3, kDim, kMargin);
+    saved_as(c, y + 48, kMargin);
+    if (fixed_by_calibrating(count_reason()))
+        three("cal", "Calibrate", Kind::PRIMARY, "test_start", "Test anyway", Kind::NORMAL, "menu", "Back");
+    else two("test_start", "Start", Kind::PRIMARY, "menu", "Back", Kind::NORMAL);
 }
 
 void Ui::draw_cal(Canvas &c) {
-    for (int i = 0; i < kCalPositions; i++) { // progress, in calibration order
-        const int x = kTex / 2 + (2 * i - (kCalPositions - 1)) * 20 - 14;
-        c.fill(x, 30, x + 28, 46, kept(kCalOrder[i]) ? kGood : Col{80, 80, 84});
+    for (int i = 0; i < kCalPositions; i++) {
+        const int x = kTex / 2 + (2 * i - (kCalPositions - 1)) * 22 - 15;
+        const bool done = kept(kCalOrder[i]), cur = i == step;
+        Col col = {80, 80, 84};
+        if (done) col = kGood;
+        else if (cur) col = kYellow;
+        c.fill_round(x, cur ? 26 : 30, x + 30, cur ? 50 : 46, 6, col);
     }
-    c.text(msg, kTex / 2, 76, 3, msg_col);
+    c.text(msg, kTex / 2, 78, 3, msg_col);
     if (cam_fps > 0 && cam_fps < 30)
-        c.text(fmt("Eye cameras at %.0f fps, clicks will fail", cam_fps), kTex / 2, 120, 3, kWarn);
+        c.text(fmt("Eye cameras too slow (%.0f fps). Clicks may fail", cam_fps), kTex / 2, 122, 3, kWarn);
     auto [tpx, tpy] = cal_target_px();
     const int tx = static_cast<int>(lround(tpx)), ty = static_cast<int>(lround(tpy));
-    c.fill(tx - 13, ty - 13, tx + 13, ty + 13, kYellow);
-    c.fill(tx - 3, ty - 3, tx + 3, ty + 3, {0, 0, 0});
-    btn(kTex - 96, "menu", "Menu", 24, 224, Kind::QUIET);
+    c.fill_round(tx - 13, ty - 13, tx + 13, ty + 13, 3, kYellow);
+    c.fill_round(tx - 3, ty - 3, tx + 3, ty + 3, 2, {0, 0, 0});
+    // Centred clear of bottom calibration targets.
+    btn(kTex - 96, "menu", "Cancel", kTex / 2 - 100, kTex / 2 + 100, Kind::QUIET);
 }
 
 void Ui::draw_cal_done(Canvas &c) {
     c.text("Calibrated", kTex / 2, 60, 6, kGood);
-    c.text(fmt("%d points in %d clicks, %.0f seconds", kCalPositions, attempts, now_s() - cal_start), kTex / 2, 180, 4,
-           kText);
-    std::string rej;
-    auto add = [&](int n, const char *what) {
-        if (n) rej += (rej.empty() ? "" : ", ") + fmt("%d %s", n, what);
-    };
-    add(n_eyes, "eyes moved");
-    add(n_slow, "too slow");
-    add(n_pointer, "hand moved");
-    add(n_other, "other");
-    c.text(rej.empty() ? "No clicks rejected" : "Rejected: " + rej, kTex / 2, 260, 3, kDim);
-    c.text(fmt("Eye movement during clicks: left %.1f°, right %.1f° (limit 5°)", sum_l / std::max(accepted, 1),
-               sum_r / std::max(accepted, 1)),
-           kTex / 2, 305, 3, kDim);
-    c.text("The tracker uses these clicks until SteamVR restarts.", kTex / 2, 420, 3, kText);
-    c.text("Test now to see what calibration changed.", kTex / 2, 462, 3, kText);
-    two("test_start", "Test accuracy", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+    c.text(fmt("Done in %.0f seconds.", now_s() - cal_start), kTex / 2, 220, 4, kText);
+    c.text("Lasts until SteamVR restarts.", kTex / 2, 300, 3, kDim);
+    c.text("Now test how well it works.", kTex / 2, 345, 3, kDim);
+    two("test_start", "Test now", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
 }
 
 void Ui::draw_test_done(Canvas &c) {
-    c.text("Accuracy " + acc_str(last.acc) + "°", kTex / 2, 50, 6, rating_col(last.acc));
-    c.text(rating(last.acc), kTex / 2, 120, 4, rating_col(last.acc));
-    grid(c, last.per, last.unsure, kTex / 2 - 3 * 156 / 2 - 6, 180, 156, 64, 3);
-    c.text(last.unsure ? kLooksDiffered : "Error per direction, lower is better", kTex / 2, 400, 3,
-           last.unsure ? kWarn : kDim);
-    int y = 455;
-    auto row = [&](const char *label, const std::string &v, Col vc) {
-        c.text(label, 200, y, 3, kDim, false);
-        c.text(v, 470, y, 3, vc, false);
-        y += 38;
-    };
-    row("Jitter", fmt("%.1f°", last.prec), kText);
-    row("Shift",
-        fmt("%.1f° %s, %.1f° %s", fabs(last.bh), last.bh >= 0 ? "right" : "left", fabs(last.bv),
-            last.bv >= 0 ? "up" : "down"),
-        kText);
-    row("Eyes tracked", fmt("%.0f%% of the time", last.valid), kText);
-    row("Lost track", eyes_lost(last.drop_l, last.drop_r), last.drop_l + last.drop_r ? kWarn : kText);
-    y += 12;
-    c.fill(150, y, kTex - 150, y + 2, {80, 80, 84});
-    y += 26;
-    bool next_cal = true;
-    if (last_slot >= 0) {
-        const int ins = last_slot / 2;
-        c.text("Saved as: " + std::string(kCond[ins][last_slot % 2]), kTex / 2, y, 3, kText);
-        next_cal = last_slot % 2 == 0;
-        if (res[ins][1 - last_slot % 2].when > 0) {
-            const double d = shown_change(res[ins][0].acc, res[ins][1].acc);
-            c.text("Calibration: " + change(d), kTex / 2, y + 42, 3, d >= 0 ? kGood : kWarn);
-        } else if (next_cal) {
-            c.text("Next: calibrate, then test again", kTex / 2, y + 42, 3, kText);
-        }
-    } else {
-        const char *why = "Not saved: calibrated with the other lenses.";
-        if (!log_seen) why = "Not saved: the eye tracker's log was not found.";
-        else if (accepts_since_start > 0 && accepts_since_start < kTrackerKeeps)
-            why = "Not saved: partly calibrated. Restart SteamVR or calibrate.";
-        c.text(why, kTex / 2, y, 3, kWarn);
+    std::string tested = "Another eye tracker";
+    if (last_reason != NotCounted::OTHER) {
+        tested = last_tracker == kCustomTracker ? "Custom tracker" : "Standard tracker";
+        tested += inserts ? "  •  With lens inserts" : "  •  No lens inserts";
     }
-    const int by = kTex - 200;
-    btn(by, "test_start", "Test again", 40, 250);
-    btn(by, "cal", "Calibrate", 262, 472, next_cal ? Kind::PRIMARY : Kind::NORMAL);
-    btn(by, "compare", "Compare results", 484, 772, next_cal ? Kind::NORMAL : Kind::PRIMARY);
-    btn(by, "menu", "Menu", 784, 984);
+    c.text(tested, kTex / 2, 34, 3, kDim);
+    terms_btn();
+    c.text("Off by " + acc_str(last.acc) + "°", kTex / 2, 86, 7, rating_col(last.acc));
+    c.text(rating(last.acc), kTex / 2, 174, 5, rating_col(last.acc));
+    c.text(rating_of(last.acc).hint, kTex / 2, 238, 3, kDim);
+    c.fill(80, 294, kTex - 80, 296, kDivider);
+    c.text("Directions", 80, 326, 3, kDim, false);
+    grid(c, last.grid, 80, 366, 116, 62, 3);
+    c.text("Dark", 80, 602, 3, kDim, false);
+    cell(c, last.dark, 196, 590, 244, 46, 3);
+    c.text("Bright", 80, 658, 3, kDim, false);
+    cell(c, last.bright, 196, 646, 244, 46, 3);
+    c.text("Details", 500, 326, 3, kDim, false);
+    const auto rows = detail_rows(last, false);
+    for (int r = 0; r < 5; r++) {
+        const int ry = 366 + r * 66;
+        if (r % 2 == 0) c.fill_round(500, ry, 944, ry + 62, 8, {47, 48, 52});
+        c.text(kDetails[r].label, 520, ry + 20, 3, kDim, false);
+        c.text(rows[r].text, 924 - Canvas::width(rows[r].text, 3), ry + 20, 3, rows[r].col, false);
+    }
+    const bool next_cal = fixed_by_calibrating(last_reason);
+    if (last_reason != NotCounted::NONE) c.text(not_counted_text(last_reason, true), kTex / 2, 774, 3, kWarn);
+    else c.text("Lower is better", kTex / 2, 774, 3, kDim);
+    const char *mid_id = next_cal ? "cal" : "compare";
+    const char *mid_lbl = next_cal ? "Calibrate" : "Results";
+    three("test_start", "Test again", Kind::NORMAL, mid_id, mid_lbl, Kind::PRIMARY, "menu", "Menu");
 }
 
-// The comparison table: one column per test (no inserts | inserts, each not calibrated | calibrated), one row per
-// measure.
-static const int kColX0 = 196, kColW = 190, kGroupGap = 20;
-static const int kRowY[4] = {452, 496, 540, 584}; // Jitter, Shift, Eyes tracked, Lost track
-static int col_x(int j) { return kColX0 + j * kColW + (j / 2) * kGroupGap + kColW / 2; }
-static void label(Canvas &c, const char *t, int y) { c.text(t, 40, y, 3, kDim, false); }
+namespace {
+const int kColX0 = 206, kColW = 190, kGroupGap = 24;
+const int kRowY[5] = {456, 494, 532, 570, 608};
+const int kGridY0 = 242, kGridW = 56, kGridH = 40;
+const int kDarkY = 380, kBrightY = 412, kLightH = 26;
+int col_x(int j) { return kColX0 + j * kColW + (j / 2) * kGroupGap + kColW / 2; }
+void label(Canvas &c, const char *t, int y) { c.text(t, 32, y, 3, kDim, false); }
 
-// One column of the comparison; false if it has no test
-static bool compare_column(Canvas &c, int j, const TestResult &x, bool share) {
-    c.text(j % 2 ? "Calibrated" : "Not calibrated", col_x(j), 162, 3, kDim);
-    if (x.when == 0) { // what fills this column
-        static const char *const how[4][2] = {{"Restart SteamVR,", "then test"},
-                                              {"Calibrate,", "then test"},
-                                              {"Only if you use", "lens inserts"},
-                                              {"Only if you use", "lens inserts"}};
-        c.fill(col_x(j) - 90, 282, col_x(j) + 90, 426, {50, 50, 54});
-        c.text("No test yet", col_x(j), share ? 340 : 312, 3, kDim);
+void compare_column(Canvas &c, int x, const char *head, const TestResult &r, bool share, const char *const how[2]) {
+    c.text(head, x, 148, 3, kDim);
+    if (r.when == 0) {
+        c.fill_round(x - 90, kGridY0, x + 90, kBrightY + kLightH, 10, {50, 51, 56});
+        c.text("No test yet", x, share ? 328 : 302, 3, kDim);
         if (!share) {
-            c.text(how[j][0], col_x(j), 358, 2, kDim);
-            c.text(how[j][1], col_x(j), 386, 2, kDim);
+            c.text(how[0], x, 348, 2, kDim);
+            c.text(how[1], x, 376, 2, kDim);
         }
-        c.text("-", col_x(j), 222, 3, kDim);
-        for (const int r : kRowY) c.text("-", col_x(j), r, 3, kDim);
-        return false;
+        return;
     }
-    c.text(acc_str(x.acc) + "°", col_x(j), 206, 5, rating_col(x.acc));
-    grid(c, x.per, x.unsure, col_x(j) - 90, 282, 56, 44, 2);
-    const int lost = x.drop_l + x.drop_r;
-    c.text(fmt("%.1f°", x.prec), col_x(j), kRowY[0], 3, kText);
-    c.text(fmt("%.1f°", hypot(x.bh, x.bv)), col_x(j), kRowY[1], 3, kText);
-    c.text(fmt("%.0f%%", x.valid), col_x(j), kRowY[2], 3, x.valid < 95 ? kWarn : kText);
-    c.text(lost ? fmt("%d×", lost) : "never", col_x(j), kRowY[3], 3, lost ? kWarn : kText);
-    return true;
+    c.text(acc_str(r.acc) + "°", x, 188, 5, rating_col(r.acc));
+    grid(c, r.grid, x - 90, kGridY0, kGridW, kGridH, 2);
+    cell(c, r.dark, x - 90, kDarkY, 180, kLightH, 2);
+    cell(c, r.bright, x - 90, kBrightY, 180, kLightH, 2);
+    const auto rows = detail_rows(r, true);
+    for (int i = 0; i < 5; i++) c.text(rows[i].text, x, kRowY[i], 3, rows[i].col);
 }
+} // namespace
 
 void Ui::draw_compare(Canvas &c, bool share) {
-    c.text(share ? "Steam Frame eye tracking" : "Comparison", kTex / 2, 24, 5, kText);
-    auto at = [&](int j) -> const TestResult & { return res[j / 2][j % 2]; };
+    c.text(share ? "Steam Frame eye tracking" : "Results", kTex / 2, 24, 5, kText);
+    if (!share) terms_btn();
+    // j = inserts * 2 + tracker
+    auto at = [&](int j) -> const TestResult & { return res[j % 2][j / 2]; };
+    bool any = false;
+    for (int j = 0; j < 4; j++) any |= at(j).when > 0;
+    if (!any && !share) {
+        c.fill_round(kMargin, 270, kTex - kMargin, 520, 16, {50, 51, 56});
+        c.text("No saved results yet", kTex / 2, 330, 4, kText);
+        c.para("Calibrate and run an accuracy test to compare Standard and Custom trackers, with or without lens "
+               "inserts.",
+               402, 3, kDim, 170);
+        two("test", "Test accuracy", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+        return;
+    }
     for (int i = 0; i < 2; i++) {
         const int g0 = kColX0 + i * (2 * kColW + kGroupGap);
-        c.text(i ? "Inserts" : "No inserts", g0 + kColW, 96, 4, kText);
-        c.fill(g0 + 8, 146, g0 + 2 * kColW - 8, 148, {70, 70, 74});
+        c.text(i ? "With inserts" : "Without inserts", g0 + kColW, 88, 4, kText);
+        c.fill(g0 + 8, 134, g0 + 2 * kColW - 8, 136, kDivider);
     }
-    label(c, "Accuracy", 222);
-    label(c, "Directions", 340);
-    const char *rows[4] = {"Jitter", "Shift", "Eyes tracked", "Lost track"};
-    for (int r = 0; r < 4; r++) label(c, rows[r], kRowY[r]);
-    bool any = false, unsure = false;
-    for (int j = 0; j < 4; j++) {
-        any |= compare_column(c, j, at(j), share);
-        unsure |= at(j).when > 0 && at(j).unsure;
-    }
-    // what calibrating and inserts change in accuracy, in the column they describe
-    c.fill(40, 632, kTex - 40, 634, {70, 70, 74});
-    label(c, "Calibrating", 652);
-    label(c, "Inserts", 696);
+    for (int r = 0; r < 5; r += 2) c.fill_round(22, kRowY[r] - 7, kTex - 22, kRowY[r] + 30, 6, {47, 48, 52});
+    label(c, "Off by", 204);
+    label(c, "Directions", 296);
+    label(c, "Dark", kDarkY + 3);
+    label(c, "Bright", kBrightY + 3);
+    for (int r = 0; r < 5; r++) label(c, kDetails[r].label, kRowY[r]);
+    const bool has_ins = inserts || at(2).when > 0 || at(3).when > 0;
+    const char *const how[4][2] = {{"Calibrate,", "then test"},
+                                   {"Use custom,", "then test"},
+                                   {has_ins ? "Calibrate," : "Only if you", has_ins ? "then test" : "have inserts"},
+                                   {has_ins ? "Use custom," : "Only if you", has_ins ? "then test" : "have inserts"}};
+    for (int j = 0; j < 4; j++) compare_column(c, col_x(j), j % 2 ? "Custom" : "Standard", at(j), share, how[j]);
+    c.fill(32, 650, kTex - 32, 652, kDivider);
     auto delta = [&](int j, int y, const TestResult &base) {
-        if (at(j).when == 0 || base.when == 0) {
-            c.text("-", col_x(j), y, 3, kDim);
-            return;
-        }
-        const double d = shown_change(base.acc, at(j).acc); // > 0: better
-        c.text(change(d), col_x(j), y, 3, d >= 0 ? kGood : kWarn);
+        if (at(j).when == 0 || base.when == 0) return;
+        const double d = shown_change(base.acc, at(j).acc);
+        c.text(change(d), col_x(j), y, 3, change_col(d));
     };
-    delta(1, 652, at(0));
-    delta(3, 652, at(2));
-    delta(2, 696, at(0));
-    delta(3, 696, at(1));
-    c.text(any ? "Lower is better" : "Run a test to fill this in", kTex / 2, 762, 3, kDim);
-    if (unsure) c.text(kLooksDiffered, kTex / 2, 804, 3, kWarn);
+    label(c, "vs Standard", 666);
+    label(c, "vs No inserts", 708);
+    delta(1, 666, at(0));
+    delta(3, 666, at(2));
+    delta(2, 708, at(0));
+    delta(3, 708, at(1));
+    c.text("Lower is better", kTex / 2, 768, 3, kDim);
     if (share) compare_versions(c);
     else compare_buttons(c, any);
 }
 
-void Ui::compare_versions(Canvas &c) const { // what the numbers were made with, so that shared results compare fairly
+void Ui::compare_versions(Canvas &c) const {
     auto list = [&](std::string TestResult::*m) {
         std::vector<std::string> v;
         for (const auto &row : res)
-            for (const auto &x : row) {
+            for (const TestResult &x : row) {
                 if (x.when == 0) continue;
                 std::string s = (x.*m).empty() ? "unknown" : x.*m;
                 if (std::find(v.begin(), v.end(), s) == v.end()) v.push_back(s);
@@ -355,69 +462,328 @@ void Ui::compare_versions(Canvas &c) const { // what the numbers were made with,
     };
     auto app = list(&TestResult::app_ver), et = list(&TestResult::et_ver);
     const bool mixed = app.size() > 1 || et.size() > 1;
-    // et_ver is the eye tracker's version, which is the SteamVR version it ships with: the name users know
-    c.text((mixed ? "Mixed versions: Frame-EyeCal " : "Frame-EyeCal ") + join(app) + ", SteamVR " + join(et), kTex / 2,
-           kTex - 124, 3, mixed ? kWarn : kDim);
+    // et_ver matches the SteamVR version it ships with.
+    const std::string line =
+        (mixed ? "Mixed versions: Frame-EyeCal " : "Frame-EyeCal ") + join(app) + ", SteamVR " + join(et);
+    const int sz = Canvas::width(line, 3) > kTex - 80 ? 2 : 3;
+    c.text(line, kTex / 2, kTex - 124, sz, mixed ? kWarn : kDim);
     char d[32];
     const time_t now = time(nullptr);
-    strftime(d, sizeof d, "%Y-%m-%d", localtime(&now));
+    tm l{};
+    localtime_r(&now, &l);
+    strftime(d, sizeof d, "%Y-%m-%d", &l);
     c.text(d, kTex / 2, kTex - 80, 3, kDim);
 }
 
 void Ui::compare_buttons(Canvas &c, bool any) {
     const bool armed = clear_armed > 0;
     if (any) {
-        btn(kTex - 140, "clear", armed ? "Really clear?" : "Clear results", 72, 352,
-            armed ? Kind::DANGER : Kind::QUIET);
-        btn(kTex - 140, "share", "Save image", 372, 652);
+        btn(kFooterY, "clear", armed ? "Tap to confirm" : "Clear results", 72, 352, armed ? Kind::DANGER : Kind::QUIET);
+        btn(kFooterY, "share", "Save image", 372, 652);
     }
-    btn(kTex - 140, "menu", "Menu", any ? 672 : 332, any ? 952 : 692);
-    if (!saved_image.empty()) c.text(saved_image, kTex / 2, kTex - 38, 3, saved_ok ? kGood : kBad);
+    btn(kFooterY, "menu", "Menu", any ? 672 : 332, any ? 952 : 692);
+    if (!saved_image.empty()) c.text(saved_image, kTex / 2, kTex - 46, 3, saved_ok ? kGood : kBad);
 }
 
 void Ui::draw_help(Canvas &c) {
-    c.text("Help", kTex / 2, 40, 5, kText);
-    c.text("To compare", 70, 130, 4, kText, false);
-    int y = 190;
-    for (const char *p : {"1.  Restart SteamVR, open this app with slow clicks", "2.  Test accuracy",
-                          "3.  Calibrate, then test again", "4.  With lens inserts: switch Lens inserts and repeat"})
-        y = c.para(p, y, 3, kText, 70) + 6;
-    y = c.para("Slow click: hold the trigger half a second. It never calibrates.", y + 4, 3, kDim, 70);
-    y = c.para("Results depend on fit: reseating the headset changes them.", y + 4, 3, kDim, 70);
-    c.text("How calibration works", 70, y + 40, 4, kText, false);
-    y += 100;
-    for (const std::string &p : {std::string("Short laser clicks on SteamVR menus calibrate the tracker"),
-                                 fmt("It keeps the last %d until SteamVR restarts", kTrackerKeeps),
-                                 std::string("Most fail when no app uses eye tracking (reduced fps)")}) {
-        c.text("•", 90, y, 3, kText, false);
-        y = c.para(p, y, 3, kText, 70, 120) + 6;
-    }
-    c.text("Found by testing on SteamVR 2.18. Updates can change it.", 70, y + 20, 3, kDim, false);
-    two("terms", "Glossary", Kind::NORMAL, "menu", "Menu", Kind::NORMAL, kTex - 120);
+    c.text("Help", kTex / 2, 60, 6, kText);
+    int y = c.para("Your headset tracks your eyes to see where you look. This app measures how accurate it is and "
+                   "offers a custom eye tracker.",
+                   196, 4, kText, kMargin);
+    c.text("Quick start", kMargin, y + 36, 4, kText, false);
+    y += 104;
+    for (const char *p : {"1.  Calibrate your current eye tracker", "2.  Run Test accuracy",
+                          "3.  Try the Custom eye tracker (from Menu or Settings) and compare in Results"})
+        y = c.para(p, y, 3, kText, kMargin) + 12;
+    c.para("Accuracy depends on headset fit and can change when you reseat it.", y + 20, 3, kDim, kMargin);
+    two("terms", "The numbers", Kind::NORMAL, "menu", "Back", Kind::NORMAL);
 }
 
 void Ui::draw_terms(Canvas &c) {
-    c.text("Glossary", kTex / 2, 60, 6, kText);
-    int y = 190;
-    const std::string calibrated =
-        fmt("The tracker has %d good clicks. Partly: 1 to %d", kTrackerKeeps, kTrackerKeeps - 1);
-    for (auto [term, what] : std::initializer_list<std::pair<const char *, const char *>>{
-             {"Calibrated", calibrated.c_str()},
-             {"Accuracy", "How far the gaze is from where you look"},
-             {"Degrees", "2° is about your thumb's width at arm's length"},
-             {"Jitter", "How much the tracked gaze wobbles"},
-             {"Shift", "How far the gaze is off in one direction"},
-             {"Eyes tracked", "How much of the test your eyes were seen"},
-             {"Lost track", "How often an eye was briefly lost"}}) {
-        c.text(term, 70, y, 3, kDim, false);
-        y = c.para(what, y, 3, kText, 50, 290) + 24;
-    }
-    two("help", "Help", Kind::NORMAL, "menu", "Menu", Kind::NORMAL);
+    c.text("The numbers", kTex / 2, 54, 6, kText);
+    int y = 154;
+    auto term = [&](const char *t, const char *what) {
+        c.text(t, 56, y, 3, kDim, false);
+        y = c.para(what, y, 3, kText, 48, 270) + 18;
+    };
+    term("Off by", "Average error from where you look. Lower is better.");
+    term("2°", "About a thumb's width at arm's length.");
+    term("Directions", "Error in each part of your view (3×3 grid).");
+    term("Dark / Bright", "Error on dark and bright backgrounds (pupil size).");
+    for (const Detail &d : kDetails) term(d.label, d.help);
+    one("terms_back", "Back", Kind::NORMAL);
 }
 
 void Ui::draw_message(Canvas &c) {
     c.text(msg_title, kTex / 2, 60, 6, kWarn);
     c.para(msg_text, 200, 4, kText, kMargin);
-    if (msg_fatal) btn(kTex - 200, "exit", "Exit", kTex / 2 - 180, kTex / 2 + 180, Kind::PRIMARY);
-    else two("test_start", "Test again", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+    if (msg_fatal) one("exit", "Exit", Kind::PRIMARY);
+    else two(msg_retry_id.c_str(), msg_retry_label.c_str(), Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+}
+
+void Ui::draw_update(Canvas &c) {
+    c.text("Update", kTex / 2, 60, 6, kText);
+    int y = 200;
+    switch (upd) {
+    case Upd::CHECKING:
+        c.para("Looking for a new version...", y, 4, kText, kMargin);
+        one("settings", "Back", Kind::NORMAL);
+        break;
+    case Upd::LATEST:
+        y = c.para("You're up to date", y, 4, kGood, kMargin);
+        c.para(version + " is the newest version.", y + 20, 3, kDim, kMargin);
+        one("settings", "Back", Kind::NORMAL);
+        break;
+    case Upd::AVAILABLE: {
+        const std::string have = is_release_version(version) ? version : "a development build";
+        y = c.para("New version: " + upd_tag, y, 4, kGood, kMargin);
+        c.para("You have " + have +
+                   ". The app closes, updates and opens again by itself. Your results and calibrations are kept.",
+               y + 20, 3, kDim, kMargin);
+        two("upd_yes", "Update", Kind::PRIMARY, "settings", "Not now", Kind::NORMAL);
+        break;
+    }
+    case Upd::CHECK_FAILED:
+        y = c.para("Couldn't check for updates", y, 4, kWarn, kMargin);
+        c.para(upd_err, y + 20, 3, kText, kMargin);
+        two("update", "Try again", Kind::PRIMARY, "settings", "Back", Kind::NORMAL);
+        break;
+    case Upd::INSTALLING:
+        y = c.para("Updating to " + upd_tag + "...", y, 4, kText, kMargin);
+        c.para("The app closes and opens again when it is done.", y + 20, 3, kDim, kMargin);
+        break;
+    case Upd::INSTALL_FAILED:
+        y = c.para("Update failed", y, 4, kBad, kMargin);
+        y = c.para(upd_err, y + 20, 3, kText, kMargin);
+        c.para("Details: ~/.local/share/frame-eyecal/update.log", y + 20, 3, kDim, kMargin);
+        two("update", "Try again", Kind::PRIMARY, "settings", "Back", Kind::NORMAL);
+        break;
+    }
+}
+
+void Ui::switch_row(Canvas &c, int y, const char *label, const char *sub, const char *key, int value,
+                    std::initializer_list<const char *> names) {
+    row_label(c, y, 60, label, sub, true);
+    const int n = static_cast<int>(names.size()), ctrl_x0 = 514, ctrl_w = 450, gap = 6;
+    const int seg_w = (ctrl_w - (n - 1) * gap) / n;
+    int i = 0;
+    for (const char *name : names) {
+        const int x0 = ctrl_x0 + i * (seg_w + gap);
+        const int x1 = (i == n - 1) ? (ctrl_x0 + ctrl_w) : (x0 + seg_w);
+        btn(y, fmt("%s_%d", key, i), name, x0, x1, i == value ? Kind::SELECTED : Kind::QUIET, 68);
+        i++;
+    }
+}
+
+void Ui::draw_play_menu(Canvas &c) {
+    c.text("Try it out", kTex / 2, 46, 6, kText);
+    const bool depth = play_opts.mode == PlayMode::DEPTH;
+    btn(128, "mode_0", "Follow my eyes", 60, 502, depth ? Kind::QUIET : Kind::SELECTED);
+    Kind near_far = depth ? Kind::SELECTED : Kind::QUIET;
+    if (!rec_ok) near_far = Kind::DISABLED;
+    btn(128, "mode_1", "Near and far", 522, 964, near_far);
+    const char *what = depth ? "Look at a near frame, then a far square. The one you look at lights up."
+                             : "A square follows where the headset thinks you look.";
+    int y = c.para(what, 224, 3, kText, 60);
+    y = c.para("Tilt your head down any time to come back here.", y + 6, 3, kDim, 60);
+    if (!rec_ok) y = c.para("Near and far is not supported on this SteamVR version.", y + 6, 3, kWarn, 60);
+    c.fill(60, y + 18, kTex - 60, y + 20, kDivider);
+    y += 40;
+    auto row = [&](const char *label, const char *sub, const char *key, int value,
+                   std::initializer_list<const char *> names) {
+        switch_row(c, y, label, sub, key, value, names);
+        y += 80;
+    };
+    if (!depth) {
+        row("Trail", "", "trail", play_opts.trail, {"Off", "On"});
+        row("Dot to look at", "", "dot", play_opts.dot, {"Off", "On"});
+        row("Tiles to look at", "", "tiles", play_opts.tiles, {"Off", "Small", "Big"});
+        if (rec_ok) row("Each eye", "Left blue, right red", "eyes", play_opts.eyes, {"Off", "On"});
+    }
+    row("Background", "", "bg", play_opts.bg, {"Dark", "Gray", "Bright"});
+    two("play_start", play_paused ? "Continue" : "Start", Kind::PRIMARY, "menu", "Back", Kind::NORMAL);
+}
+
+void Ui::draw_settings(Canvas &c) {
+    c.text("Settings", kTex / 2, 50, 6, kText);
+    const int x0 = 90, x1 = kTex - 90;
+    tracker_row(c, 148, x0, x1);
+    lens(c, 246, x0, x1);
+    int y = 344;
+    if (choice.tracker == Tracker::CUSTOM && custom_why.empty()) {
+        toggle_row(c, y, x0, x1, "Auto recenter", "Prompts to look at a dot if fit changes", "rc", choice.recentre,
+                   "Off", "On");
+        y += 98;
+    }
+    toggle_row(c, y, x0, x1, "Always 90 fps", "Faster foveated streaming, uses more power", "f90", choice.force90,
+               "Off", "On");
+    y += 98;
+    c.fill(x0, y + 10, x1, y + 12, kDivider);
+    y += 36;
+    btn(y, "update", "Check for updates", x0, x1);
+    y += 116;
+    std::string dev = fmt("Display %d Hz  •  ", display_hz);
+    dev += cam_fps < 0 ? "Eye cameras: measuring" : fmt("Eye cameras %.0f fps", cam_fps);
+    c.text(dev, kTex / 2, y, 3, cam_fps >= 0 && cam_fps < 60 ? kWarn : kDim);
+    if (!version.empty()) c.text("Frame-EyeCal " + version, kTex / 2, y + 44, 3, kDim);
+    one("menu", "Back", Kind::NORMAL);
+}
+
+const char *Ui::tracker_label() const {
+    switch (tracker_now_state()) {
+    case TrackerState::STANDARD: return "Standard";
+    case TrackerState::OTHER: return "Other";
+    case TrackerState::PAUSED: return "Paused";
+    case TrackerState::FAILED: return "Switch failed";
+    case TrackerState::SWITCHING: return "Switching...";
+    case TrackerState::STARTING: return "Starting...";
+    case TrackerState::CUSTOM: return "Custom";
+    }
+    return "";
+}
+
+void Ui::help_btn(int x, int y, const char *key) {
+    buttons.push_back({x, y, x + 48, y + 48, std::string("info_") + key, "?", Kind::QUIET});
+}
+
+void Ui::tracker_row(Canvas &c, int y, int x0, int x1) {
+    row_label(c, y, x0, "Eye tracker", "SteamVR's tracker or Frame-EyeCal's");
+    help_btn(x1 - 352, y + 14, choice.tracker == Tracker::CUSTOM ? "custom" : "stock");
+    btn(y, "tracker", std::string(tracker_label()) + "  ›", x1 - 284, x1, Kind::NORMAL);
+}
+
+namespace {
+constexpr int kCardMargin = 40, kCardTop = 126, kCardBottom = 710, kCardGap = 14;
+constexpr int kLx0 = kCardMargin, kLx1 = kTex / 2 - kCardGap, kRx0 = kTex / 2 + kCardGap, kRx1 = kTex - kCardMargin;
+constexpr Col kCardEdge = kButton, kCardChosen{150, 150, 110};
+void card(Canvas &c, int x0, int x1, bool sel) {
+    c.outline_round(x0, kCardTop, x1, kCardBottom, 16, 3, sel ? kCardChosen : kCardEdge,
+                    sel ? Col{47, 48, 46} : Col{44, 45, 49});
+}
+} // namespace
+
+void Ui::draw_stock_card(Canvas &c) {
+    const bool custom = choice.tracker == Tracker::CUSTOM, busy = sw_job != nullptr;
+    card(c, kLx0, kLx1, !custom);
+    c.text("Standard", kLx0 + 24, kCardTop + 28, 4, kText, false);
+    help_btn(kLx1 - 68, kCardTop + 20, "stock");
+    const int rm = kTex - kLx1 + 24;
+    const int y = c.para("Built into SteamVR.", kCardTop + 108, 3, kText, rm, kLx0 + 24);
+    c.para("Calibrates itself in the background and from laser clicks. Resets when SteamVR restarts.", y + 14, 3, kDim,
+           rm, kLx0 + 24);
+    std::string l = custom ? "Use standard" : "In use";
+    Kind k = custom ? Kind::NORMAL : Kind::ACTIVE;
+    if (busy) {
+        l = "Switching...";
+        k = Kind::DISABLED;
+    }
+    btn(kCardBottom - 104, "use_stock", l, kLx0 + 24, kLx1 - 24, k);
+}
+
+void Ui::draw_custom_card(Canvas &c) {
+    const bool custom = choice.tracker == Tracker::CUSTOM, busy = sw_job != nullptr, usable = custom_why.empty();
+    card(c, kRx0, kRx1, custom);
+    const Col tc = usable ? kText : kDim;
+    c.text("Custom", kRx0 + 24, kCardTop + 28, 4, tc, false);
+    help_btn(kRx1 - 68, kCardTop + 20, "custom");
+    const int rm = kCardMargin + 24;
+    int y = kCardTop + 108;
+    for (const char *adv : {"Own 3D eye model", "Saved across restarts", "Calibrate by just looking"}) {
+        c.text("•", kRx0 + 24, y, 3, tc, false);
+        y = c.para(adv, y, 3, tc, rm, kRx0 + 52) + 8;
+    }
+    const StoredCal &cal = ccal_now();
+    const bool calibrated = cal.created != 0;
+    if (!usable) c.para(custom_why, y + 18, 3, kWarn, rm, kRx0 + 24);
+    else if (calibrated) c.text("Calibrated " + date_str(cal.created), kRx0 + 24, y + 18, 3, kGood, false);
+    else c.text("Needs calibration (~35 s)", kRx0 + 24, y + 18, 3, kDim, false);
+    std::string l = calibrated ? "Use custom" : "Calibrate to use";
+    // do_start refuses to replace another app's LD_PRELOAD tracker
+    Kind k = usable && live.running != Running::OTHER ? Kind::PRIMARY : Kind::DISABLED;
+    if (custom) {
+        if (!usable) {
+            l = "Paused";
+            k = Kind::DISABLED;
+        } else if (custom_running()) {
+            l = "In use";
+            k = Kind::ACTIVE;
+        } else {
+            l = "Starting...";
+            k = Kind::DISABLED;
+        }
+    }
+    if (busy) {
+        l = "Switching...";
+        k = Kind::DISABLED;
+    }
+    btn(kCardBottom - 104, calibrated ? "use_custom" : "ccal_intro", l, kRx0 + 24, kRx1 - 24, k);
+}
+
+void Ui::draw_tracker(Canvas &c) {
+    c.text("Eye tracker", kTex / 2, 46, 6, kText);
+    draw_stock_card(c);
+    draw_custom_card(c);
+    int y = kCardBottom + 24;
+    if (!sw_err.empty()) y = c.para("Switch failed: " + sw_err, y, 3, kBad, kCardMargin) + 6;
+    else if (live.running == Running::OTHER)
+        y = c.para("Another app's eye tracker is running. Frame-EyeCal leaves it alone.", y, 3, kWarn, kCardMargin) + 6;
+    if (custom_running())
+        c.para("Reporting an eye tracking bug to Valve? Switch to Standard first to check if it still happens.", y, 3,
+               kDim, kCardMargin);
+    one("tracker_back", "Back", Kind::NORMAL);
+}
+
+void Ui::draw_info(Canvas &c) {
+    const InfoText *i = find_info(info_key);
+    if (!i) return;
+    c.text(i->title, kTex / 2, 60, 6, kText);
+    c.para(i->text, 200, 4, kText, 100);
+    one("info_back", "Back", Kind::NORMAL);
+}
+
+void Ui::draw_ccal_intro(Canvas &c) {
+    c.text("Calibrate", kTex / 2, 60, 6, kText);
+    int y = c.para("Look at each dot until it moves on.", 200, 4, kText, kMargin);
+    y = c.para("The background shifts from dark to bright. About 35 seconds, no clicking.", y + 26, 3, kDim, kMargin);
+    const StoredCal &cal = ccal_now();
+    const bool selected = choice.tracker == Tracker::CUSTOM;
+    std::string what = "This replaces your calibration from " + date_str(cal.created) + ".";
+    if (!cal.created)
+        what = selected ? "There is no calibration for this lens setting yet."
+                        : "When it finishes, the custom tracker takes over.";
+    if (inserts) what += " Saved for lens inserts.";
+    c.para(what, y + 26, 3, kDim, kMargin);
+    c.fill(kMargin, 496, kTex - kMargin, 498, kCardEdge);
+    lens(c, 524, kMargin, kTex - kMargin);
+    if (ccal_wait > 0) c.text(ccal_token ? "Starting..." : "Starting the custom tracker...", kTex / 2, 780, 3, kDim);
+    const char *back = "Back";
+    if (!cal.created) back = selected ? "Use standard" : "Cancel";
+    two("ccal_start", "Start", ccal_wait > 0 ? Kind::DISABLED : Kind::PRIMARY, "ccal_back", back, Kind::NORMAL);
+}
+
+void Ui::draw_ccal_done(Canvas &c) {
+    if (!cfit.ok) {
+        c.text("Calibration failed", kTex / 2, 60, 6, kWarn);
+        c.para(cfit.why, 220, 4, kText, kMargin);
+        c.para(ccal_now().created ? "Your calibration from " + date_str(ccal_now().created) + " stays in use."
+                                  : "The standard tracker stays in use.",
+               440, 3, kDim, kMargin);
+        two("ccal_start", "Try again", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
+        return;
+    }
+    c.text("Calibrated", kTex / 2, 60, 6, kGood);
+    c.text("Saved. It is used from now on.", kTex / 2, 220, 4, kText);
+    c.text(choice.recentre ? "Auto recenter adjusts if the headset fit changes."
+                           : "Recalibrate any time if your gaze feels off.",
+           kTex / 2, 300, 3, kDim);
+    const bool poor_l = cfit.rms[1] >= 2.0, poor_r = cfit.rms[0] >= 2.0; // [0]=right, [1]=left LOO RMS (deg)
+    if (poor_l || poor_r) {
+        const char *who = "Both eyes were";
+        if (!poor_r) who = "The left eye was";
+        else if (!poor_l) who = "The right eye was";
+        c.text(std::string(who) + " hard to read. Try again?", kTex / 2, 400, 3, kWarn);
+        three("ccal_start", "Try again", Kind::PRIMARY, "test_start", "Test now", Kind::NORMAL, "menu", "Menu");
+        return;
+    }
+    two("test_start", "Test now", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);
 }

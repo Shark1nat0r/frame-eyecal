@@ -1,6 +1,8 @@
 -xc++
 -std=c++17
 -Ibuild/sdk
+-isystem
+build/json
 -I/usr/include/freetype2
 -Wall
 -Wextra

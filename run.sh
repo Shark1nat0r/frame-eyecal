@@ -1,5 +1,4 @@
 #!/bin/bash
-# Development: build, package and install on the headset over ssh, the same way a release is installed.
 set -euo pipefail
 cd "$(dirname "$0")"
 HOST=${FRAME_HOST:-frame}

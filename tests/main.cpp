@@ -1,4 +1,3 @@
-// Unit tests for the parts that run without SteamVR. Build and run: tests/run.sh
 #include <cstdio>
 
 #include "check.h"

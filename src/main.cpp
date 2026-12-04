@@ -1,20 +1,7 @@
-// frame-eyecal: eye-tracking calibration and accuracy test for the Steam Frame (native Linux ARM64).
-//
-// The Frame's eye tracker calibrates itself from laser clicks ("usercal"): when you click something, it assumes
-// you were looking at the click point. It keeps the last 7 good clicks, in memory only (lost when SteamVR
-// restarts), and it rejects almost every click while the eye cameras run at 15 fps, which they do whenever
-// no app reads the gaze.
-//
-// Two processes:
-//  - parent: the UI as a SteamVR overlay (OpenVR). Calibration clicks on it feed the tracker; the verdicts are
-//    read from the tracker's log.
-//  - child: an OpenXR scene (grey room, test targets). It reads the gaze every frame, which keeps the eye
-//    cameras at the display rate, and runs the accuracy test.
-//
-// Usage: frame-eyecal [--hz N]   (display rate to request, default 90)
-//
-// Source layout: ui* (the panel), scene (the test room), and around them the parts that need no SteamVR and are
-// unit-tested (tests/): test_result, gaze_test, tracker_log, link, geometry, common.
+// Steam Frame eye-tracking calibration and accuracy test.
+// Valve's tracker keeps 7 in-memory usercal clicks and rejects clicks when idle eye cameras drop to 15 fps.
+// Two processes: OpenVR overlay panel (UI + usercal clicks) and a detached OpenXR scene (reads gaze each frame
+// to keep eye cameras at display rate, runs accuracy test).
 
 #include <openvr.h>
 
@@ -36,40 +23,55 @@
 
 #include "common.h"
 #include "link.h"
+#include "recentre.h"
 #include "scene.h"
+#include "settings_file.h"
+#include "tracker_switch.h"
 #include "ui.h"
+#include "vr_settings.h"
 
-// For the uninstaller while SteamVR runs (it keeps its settings in memory and rewrites the file): remove the
-// refresh-rate setting written for the scene's application key (see "pid" in Ui::on_scene_line).
+// Uninstaller hook. While SteamVR runs it must go through VRSettings, because SteamVR overwrites the file on exit;
+// otherwise the file is edited directly.
 static int forget_settings() {
+    const double before = load_rate_before(rate_path(), choice_path());
+    vr::EVRInitError e = vr::VRInitError_None;
+    vr::VR_Init(&e, vr::VRApplication_Background);
+    if (e != vr::VRInitError_None) {
+        if (process_running("vrserver")) return 1; // running but unreachable: an edit would be overwritten
+        return forget_in_vrsettings(vrsettings_path(), before) ? 0 : 1;
+    }
+    vr::EVRSettingsError se = vr::VRSettingsError_None;
+    const std::string section = scene_settings_section();
+    vr::VRSettings()->RemoveSection(section.c_str(), &se);
+    const bool removed = removed_ok(se);
+    const bool rate_ok = restore_rate_min(before);
+    vr::VR_Shutdown();
+    return removed && rate_ok ? 0 : 1;
+}
+
+// Called by frame-eyecal-tracker.sh on swaps and restarts; connects to SteamVR whenever 90 fps is wanted, to re-apply
+// it if SteamVR reset the setting.
+static int sync_rate() {
+    const TrackerChoice c = load_choice(choice_path());
+    if (rate_action(c, load_rate_before(rate_path(), choice_path())) == RateAction::NONE) return 0;
     vr::EVRInitError e = vr::VRInitError_None;
     vr::VR_Init(&e, vr::VRApplication_Background);
     if (e != vr::VRInitError_None) return 1;
-    vr::EVRSettingsError se = vr::VRSettingsError_None;
-    const std::string section = std::string("system.generated.openxr.") + kSceneApp + ".." + kSceneApp;
-    vr::VRSettings()->RemoveSection(section.c_str(), &se);
+    const bool ok = sync_rate_file(c);
     vr::VR_Shutdown();
-    return se == vr::VRSettingsError_None ? 0 : 1;
+    return ok ? 0 : 1;
 }
 
-namespace {
-struct Args {
-    float hz = 90; // display rate to request
-    int scene_fd = -1; // set in the scene process: its end of the link
-};
-} // namespace
-static bool parse_args(int argc, char *const *argv, Args &a) {
-    for (int i = 1; i < argc; i++) {
-        if (!strcmp(argv[i], "--hz") && i + 1 < argc) a.hz = static_cast<float>(atof(argv[++i]));
-        else if (!strcmp(argv[i], "--scene-fd") && i + 1 < argc) a.scene_fd = atoi(argv[++i]);
-        else return false;
-    }
-    return true;
+// Called by frame-eyecal-tracker.sh.
+static int tracker_check() {
+    const std::string why = custom_unsupported_here();
+    if (why.empty()) return 0;
+    fprintf(stderr, "%s\n", why.c_str());
+    return 1;
 }
 
-// The scene runs as its own program: when both processes run the same executable, SteamVR gives them one
-// application identity and the eye tracker does not raise the camera rate for the scene's gaze queries.
-// A hard link next to the binary gives it a second name without a second file.
+// Hard-link a distinct executable name for the scene: sharing one binary gives both processes the same SteamVR
+// app identity, preventing the tracker from raising the eye camera rate.
 static bool link_scene_exe(const char *self, const std::string &scene_exe) {
     struct stat a{}, b{};
     if (!stat(scene_exe.c_str(), &b) && !stat(self, &a) && a.st_ino == b.st_ino) return true;
@@ -79,9 +81,8 @@ static bool link_scene_exe(const char *self, const std::string &scene_exe) {
     return false;
 }
 
-// Starts the scene detached (double fork, own session): as a child of the panel process it does not get the faster
-// eye cameras. It exits when the link to the panel closes. Returns the panel's end of the link, -1 on failure.
-static int start_scene(const std::string &scene_exe, float hz) {
+// Double-fork + setsid so the scene is not a child of the panel (otherwise SteamVR keeps eye cameras at 15 fps).
+static int start_scene(const std::string &scene_exe) {
     int sv[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv)) {
         perror("socketpair");
@@ -92,9 +93,8 @@ static int start_scene(const std::string &scene_exe, float hz) {
         close(sv[0]);
         setsid();
         if (fork() != 0) _exit(0);
-        const std::string fd = std::to_string(sv[1]), hzs = std::to_string(hz);
-        execl(scene_exe.c_str(), kSceneApp, "--scene-fd", fd.c_str(), "--hz", hzs.c_str(),
-              static_cast<char *>(nullptr));
+        const std::string fd = std::to_string(sv[1]);
+        execl(scene_exe.c_str(), kSceneApp, "--scene-fd", fd.c_str(), static_cast<char *>(nullptr));
         perror("exec scene");
         _exit(1);
     }
@@ -103,29 +103,27 @@ static int start_scene(const std::string &scene_exe, float hz) {
     return sv[0];
 }
 
-static std::string read_version(const std::string &dir) { // VERSION next to the binary, written by the release build
-    std::string version;
-    if (FILE *f = fopen((dir + "/VERSION").c_str(), "r")) {
-        char v[64] = "";
-        if (fgets(v, sizeof v, f)) version = std::string(v, strcspn(v, "\n"));
-        fclose(f);
-    }
-    return version;
+static std::string read_version(const std::string &dir) {
+    const std::string t = read_text(dir + "/VERSION");
+    return t.substr(0, t.find('\n'));
 }
 
 int main(int argc, char **argv) { // NOLINT(misc-const-correctness): the signature of main is fixed
     if (argc == 2 && !strcmp(argv[1], "--forget-settings")) return forget_settings();
-    Args args;
-    if (!parse_args(argc, argv, args)) {
-        fprintf(stderr, "usage: %s [--hz N]\n", argv[0]);
+    if (argc == 2 && !strcmp(argv[1], "--tracker-check")) return tracker_check();
+    if (argc == 2 && !strcmp(argv[1], "--sync-rate")) return sync_rate();
+    if (argc == 2 && !strcmp(argv[1], "--recentre")) return recentre_main();
+    const bool is_scene = argc == 3 && !strcmp(argv[1], "--scene-fd");
+    if (argc != 1 && !is_scene) {
+        fprintf(stderr, "usage: %s\n", argv[0]);
         return 2;
     }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     signal(SIGPIPE, SIG_IGN);
-    if (args.scene_fd >= 0) { // the child, started below
-        g_link.fd = args.scene_fd;
-        fcntl(args.scene_fd, F_SETFL, O_NONBLOCK);
-        return scene(args.hz);
+    if (is_scene) {
+        g_link.fd = atoi(argv[2]);
+        fcntl(g_link.fd, F_SETFL, O_NONBLOCK);
+        return scene();
     }
     char self[4096];
     const ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -136,12 +134,12 @@ int main(int argc, char **argv) { // NOLINT(misc-const-correctness): the signatu
     self[sl] = 0;
     const std::string dir(self, strrchr(self, '/') - self), scene_exe = dir + "/." + kSceneApp;
     if (!link_scene_exe(self, scene_exe)) return 1;
-    g_link.fd = start_scene(scene_exe, args.hz);
+    g_link.fd = start_scene(scene_exe);
     if (g_link.fd < 0) return 1;
     fcntl(g_link.fd, F_SETFL, O_NONBLOCK);
-    const int r = Ui(args.hz, read_version(dir)).run();
+    const int r = Ui(read_version(dir)).run();
     g_link.send("quit");
-    std::vector<std::string> rest; // the scene closes the link when it has ended its session
+    std::vector<std::string> rest; // wait up to 3s for scene to close socket after ending its session
     for (int i = 0; i < 300 && g_link.poll(rest); i++) std::this_thread::sleep_for(std::chrono::milliseconds(10));
     return r;
 }

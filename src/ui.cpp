@@ -1,23 +1,33 @@
 #include "ui.h"
 
 #include <cmath>
-#include <cstdint>
-#include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "canvas.h"
+#include "custom_cal.h"
 #include "common.h"
+#include "geometry.h"
+#include "playground.h"
+#include "proc.h"
 #include "link.h"
 #include "test_result.h"
 #include "tracker_log.h"
+#include "tracker_record.h"
+#include "tracker_switch.h"
 #include "targets.h"
+#include "update.h"
+#include "vr_settings.h"
 
 int Ui::run() {
     if (!font_init()) {
@@ -26,44 +36,104 @@ int Ui::run() {
     }
     if (const char *pdir = getenv("EYECAL_PREVIEW")) return preview(pdir);
     if (!connect()) return 1;
-    std::string dir = home() + "/.local/share/frame-eyecal";
-    mkdir(dir.c_str(), 0755);
-    res_path = dir + "/results.txt";
+    const std::string dir = data_dir();
+    mkdir_p(dir);
+    res_path = dir + "/tests.json";
+    if (access(res_path.c_str(), F_OK) != 0 && access(choice_path().c_str(), F_OK) != 0)
+        clear_legacy_refresh_rate(); // migrate from v1.0.x preferredRefreshRate=90
+    if (access(res_path.c_str(), F_OK) != 0) load_old_inserts(dir + "/results.txt", inserts); // migrate from v1.0.1
     load_results(res_path, res, inserts);
+    load_custom();
+    sync_rate_file(choice); // re-apply in case SteamVR reset settings
     printf("frame-eyecal: overlay %.2f m wide at %.2f m, tracker log %s\n", width_m, dist, log.path.c_str());
 
     while (!quit) {
         const double t = now_s();
+        play_look();
         place_panel(t);
         handle_overlay_events(t);
         poll_scene();
         poll_tracker(t);
+        poll_update(t);
+        poll_tracker_switch(t);
         redraw(t);
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
+    finish_tracker_switch();
     ov->DestroyOverlay(h);
     vr::VR_Shutdown();
     return 0;
 }
 
-void Ui::poll_scene() { // messages from the scene
+void Ui::poll_scene() {
     std::vector<std::string> lines;
     lines.swap(early);
     if (!g_link.poll(lines) && (screen != Screen::MESSAGE || !msg_fatal))
-        message("Scene stopped",
-                "The part of the app that shows the test room ended. Start Frame-EyeCal again from the SteamVR "
-                "dashboard.",
-                true);
+        message("Something went wrong", "Part of the app stopped. Start it again from the SteamVR dashboard.", true);
     for (const auto &l : lines) on_scene_line(l);
 }
 
-void Ui::poll_tracker(double t) { // the eye tracker's log
+void Ui::poll_tracker(double t) {
     for (const auto &l : log.poll()) on_tracker_line(parse_tracker_line(l), t);
     initial = false;
+    poll_cam_rate(t);
     if (pending != 0 && t - pending > 1.5) {
         pending = 0;
-        msg = log_seen ? "No answer from the eye tracker" : "Eye tracker log not found";
+        msg = log_seen ? "No answer from the eye tracker" : "Can't find the eye tracker log";
         msg_col = kWarn;
+        dirty = true;
+    }
+}
+
+void Ui::poll_cam_rate(double t) {
+    if (t - cam_poll >= 0.25) {
+        cam_poll = t;
+        unsigned n = 0;
+        if (cam_rec.open() && cam_rec.count(n)) cam_rate.feed(t, n);
+        else cam_rate.reset();
+    }
+    const double m = cam_rate.fps(), f = m >= 0 ? m : log_fps;
+    if (lround(f) != lround(cam_fps)) {
+        dirty |= screen == Screen::SETTINGS || f < 30 || cam_fps < 30;
+        cam_fps = f;
+    }
+}
+
+void Ui::poll_update(double t) {
+    if (upd_job && upd_job->done.load(std::memory_order_acquire)) {
+        const std::shared_ptr<Job> j = std::move(upd_job);
+        if (upd == Upd::CHECKING) {
+            if (!j->ok) {
+                upd = Upd::CHECK_FAILED;
+                upd_err = j->out;
+            } else if (!is_release_version(j->out)) {
+                upd = Upd::CHECK_FAILED;
+                upd_err = "The latest release on GitHub, " + j->out + ", is not a version number this app knows.";
+            } else {
+                upd_tag = j->out;
+                upd = update_available(version, upd_tag) ? Upd::AVAILABLE : Upd::LATEST;
+            }
+            printf("update check: %s\n", j->out.c_str());
+        } else if (upd == Upd::INSTALLING && !j->ok) {
+            upd = Upd::INSTALL_FAILED;
+            upd_err = j->out;
+        }
+        dirty = true;
+    }
+    if (upd != Upd::INSTALLING || t - upd_poll < 0.5) return;
+    upd_poll = t;
+    // install.sh usually kills this process; status file catches failures or non-dashboard launches.
+    const int st = upd_job ? -1 : update_status();
+    if (st == 0) {
+        quit = true;
+    } else if (st > 0) {
+        upd = Upd::INSTALL_FAILED;
+        upd_err = update_log_tail();
+        if (upd_err.empty()) upd_err = fmt("The installer ended with error %d.", st);
+        dirty = true;
+    } else if (t - upd_since > 180) {
+        upd = Upd::INSTALL_FAILED;
+        upd_err = "No answer from the installer.";
         dirty = true;
     }
 }
@@ -77,31 +147,44 @@ void Ui::redraw(double t) {
         flash_on = !flash_on;
         dirty = true;
     }
-    if (!dirty || screen == Screen::TESTING) return;
+    if (!dirty || panel_hidden(screen)) return;
     dirty = false;
     Canvas c = draw();
     if (use_gpu) gpu.upload(c.px, h);
     else ov->SetOverlayRaw(h, c.px.data(), kTex, kTex, 4);
 }
 
-bool Ui::connect() {
-    // Connect only after the eye tracker has raised the camera rate for the scene: it decides this about a second
-    // after the scene starts, and a panel connecting to SteamVR in that moment makes it keep the slow rate.
-    // (Once raised, the rate stays up while the scene keeps reading the gaze.)
-    log.path = home() + "/.local/share/Steam/logs/eyetracking.txt";
-    {
-        TrackerLog wait_log(log.path);
-        wait_log.skip();
-        printf("waiting for the eye cameras to speed up...\n");
-        for (double t0 = now_s(); now_s() - t0 < 10;) {
-            if (!g_link.poll(early)) break;
-            bool up = false;
-            for (const auto &l : early) up |= l.rfind("error ", 0) == 0;
-            for (const auto &l : wait_log.poll()) up |= parse_tracker_line(l).fps >= 30;
-            if (up) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+// Wait for eye cameras to ramp up (~1 s after scene starts) before VR_Init: connecting an overlay during that
+// window makes the tracker keep the slow rate. Gives up after 10 s.
+void Ui::wait_for_cameras() {
+    TrackerLog wait_log(log.path);
+    wait_log.skip();
+    // Tracker restart logs no rate change, so also measure record rate after 0.5 s (avoids stale pre-drop rate).
+    TrackerRecord rec;
+    RecordRate rate(1);
+    printf("waiting for the eye cameras to speed up...\n");
+    const double t0 = now_s();
+    while (true) {
+        const double t = now_s();
+        if (t - t0 >= 10) break;
+        if (!g_link.poll(early)) break;
+        bool up = false;
+        for (const auto &l : early) up |= l.rfind("error ", 0) == 0;
+        for (const auto &l : wait_log.poll()) up |= parse_tracker_line(l).fps >= 30;
+        unsigned n = 0;
+        if (t - t0 >= 0.5 && rec.open() && rec.count(n)) rate.feed(t, n);
+        up |= rate.fps() >= 30;
+        if (up) {
+            printf("eye cameras up after %.1f s\n", t - t0);
+            break;
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
+}
+
+bool Ui::connect() {
+    log.path = steam_log_dir() + "eyetracking.txt";
+    wait_for_cameras();
     vr::EVRInitError err = vr::VRInitError_None;
     vr::VR_Init(&err, vr::VRApplication_Overlay);
     if (err != vr::VRInitError_None) {
@@ -134,16 +217,14 @@ void Ui::show_panel() {
     }
 }
 
-// Laser clicks on any overlay reach the eye tracker as calibration clicks, whether the app uses them or not.
-// Buttons therefore act on the press and switch the panel's laser off for a moment, so the release does not
-// arrive and the tracker drops the click ("Next interaction not mouse-up").
+// Any overlay laser click feeds the eye tracker as calibration. Buttons act on press and disable the laser briefly
+// so mouse-up never arrives and the tracker drops it ("Next interaction not mouse-up").
 void Ui::set_laser(bool on) {
     ov->SetOverlayInputMethod(h, on ? vr::VROverlayInputMethod_Mouse : vr::VROverlayInputMethod_None);
     ov->SetOverlayFlag(h, vr::VROverlayFlags_MakeOverlaysInteractiveIfVisible, on);
 }
 
-// Panel placement: in front of the head; follows when you look more than 25 deg away from it.
-// During calibration it is fixed to the head like the test dots, so a dot is as far out for the eyes in both.
+// Head-locked during CAL so target eccentricities match test dots; otherwise world-locked, following past 25 deg.
 void Ui::place_panel(double t) {
     if (screen == Screen::CAL && snap && !passthrough) {
         vr::HmdMatrix34_t pm = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, static_cast<float>(-dist)}}};
@@ -151,47 +232,31 @@ void Ui::place_panel(double t) {
         snap = false;
         show_panel();
     }
-    vr::TrackedDevicePose_t pose{}; // the headset's, device 0
-    if (screen != Screen::TESTING && screen != Screen::CAL && !passthrough)
-        vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &pose, 1);
-    if (pose.bPoseIsValid) {
-        const auto &m = pose.mDeviceToAbsoluteTracking.m;
-        double hx = m[0][3], hy = m[1][3], hz = m[2][3], fx = -m[0][2], fy = -m[1][2], fz = -m[2][2];
-        double dx = hx + fx * dist, dy = hy + fy * dist, dz = hz + fz * dist; // desired centre
-        bool move = snap;
-        if (snap) {
-            cx = dx;
-            cy = dy;
-            cz = dz;
-            snap = following = false;
-        } else {
-            double vx = cx - hx, vy = cy - hy, vz = cz - hz, l = sqrt(vx * vx + vy * vy + vz * vz);
-            if ((vx * fx + vy * fy + vz * fz) / l < cos(25 * kDeg) && t - last_click > 1) following = true;
-            if (following) {
-                cx += (dx - cx) * 0.12;
-                cy += (dy - cy) * 0.12;
-                cz += (dz - cz) * 0.12;
-                following = hypot(hypot(dx - cx, dy - cy), dz - cz) > 0.01;
-                move = true;
-            }
-        }
-        if (move) { // panel faces the head, kept upright
-            double zx = hx - cx, zy = hy - cy, zz = hz - cz, l = sqrt(zx * zx + zy * zy + zz * zz);
-            zx /= l;
-            zy /= l;
-            zz /= l;
-            double xx = zz, xz = -zx, lx = hypot(xx, xz); // x = up x z
-            xx /= lx;
-            xz /= lx;
-            double yx = zy * xz, yy = zz * xx - zx * xz, yz = -zy * xx; // y = z x x
-            vr::HmdMatrix34_t pm = {
-                {{static_cast<float>(xx), static_cast<float>(yx), static_cast<float>(zx), static_cast<float>(cx)},
-                 {0, static_cast<float>(yy), static_cast<float>(zy), static_cast<float>(cy)},
-                 {static_cast<float>(xz), static_cast<float>(yz), static_cast<float>(zz), static_cast<float>(cz)}}};
-            ov->SetOverlayTransformAbsolute(h, vr::TrackingUniverseStanding, &pm);
-            show_panel();
-        }
+    if (screen == Screen::CAL || panel_hidden(screen) || passthrough) return;
+    vr::TrackedDevicePose_t pose{};
+    vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &pose, 1);
+    if (!pose.bPoseIsValid) return;
+    const auto &m = pose.mDeviceToAbsoluteTracking.m;
+    const V3 head{m[0][3], m[1][3], m[2][3]}, fwd{-m[0][2], -m[1][2], -m[2][2]};
+    const V3 want = head + fwd * dist;
+    if (snap) {
+        panel_pos = want;
+        snap = following = false;
+    } else {
+        const V3 v = panel_pos - head;
+        if (dot(v, fwd) / sqrt(dot(v, v)) < cos(25 * kDeg) && t - last_click > 1) following = true;
+        if (!following) return;
+        panel_pos = panel_pos + (want - panel_pos) * 0.12;
+        const V3 left = want - panel_pos;
+        following = sqrt(dot(left, left)) > 0.01;
     }
+    const V3 z = normalized(head - panel_pos), x = normalized({z.z, 0, -z.x}), y = cross(z, x);
+    const auto f = [](double a) { return static_cast<float>(a); };
+    vr::HmdMatrix34_t pm = {{{f(x.x), f(y.x), f(z.x), f(panel_pos.x)},
+                             {0, f(y.y), f(z.y), f(panel_pos.y)},
+                             {f(x.z), f(y.z), f(z.z), f(panel_pos.z)}}};
+    ov->SetOverlayTransformAbsolute(h, vr::TrackingUniverseStanding, &pm);
+    show_panel();
 }
 
 void Ui::handle_overlay_events(double t) {
@@ -214,24 +279,24 @@ void Ui::handle_overlay_events(double t) {
     }
 }
 
-void Ui::on_overlay_event(const vr::VREvent_t &ev, double t) { // laser input on the panel (mouse y is bottom-up)
+void Ui::on_overlay_event(const vr::VREvent_t &ev, double t) { // OpenVR mouse y is bottom-up
     const int x = static_cast<int>(ev.data.mouse.x), y = kTex - static_cast<int>(ev.data.mouse.y);
-    std::string hit;
-    for (const auto &b : buttons)
-        if (x >= b.x0 && x < b.x1 && y >= b.y0 && y < b.y1) hit = b.id;
+    int hit = -1;
+    for (size_t i = 0; i < buttons.size(); i++)
+        if (clickable(buttons[i].kind) && ::hit(buttons[i], x, y)) hit = static_cast<int>(i);
     if (ev.eventType == vr::VREvent_MouseMove && hit != hover) {
         hover = hit;
         dirty = true;
     }
     if (ev.eventType == vr::VREvent_FocusLeave) {
-        hover.clear();
+        hover = -1;
         dirty = true;
     }
-    if (ev.eventType == vr::VREvent_MouseButtonDown && !hit.empty()) { // see set_laser
+    if (ev.eventType == vr::VREvent_MouseButtonDown && hit >= 0) { // see set_laser
         set_laser(false);
         laser_back = t + 0.4;
-        printf("%ld button %s on press\n", static_cast<long>(time(nullptr)), hit.c_str());
-        act(hit);
+        const std::string id = buttons[static_cast<size_t>(hit)].id; // act() may rebuild buttons
+        act(id);
         return;
     }
     if (ev.eventType != vr::VREvent_MouseButtonUp) return;
@@ -239,13 +304,12 @@ void Ui::on_overlay_event(const vr::VREvent_t &ev, double t) { // laser input on
     if (screen == Screen::CAL) on_cal_click(x, y, t);
 }
 
-void Ui::on_cal_click(int x, int y, double t) { // a click is calibration when it hits the square
+void Ui::on_cal_click(int x, int y, double t) {
     auto [tx, ty] = cal_target_px();
     if (fabs(x - tx) < 40 && fabs(y - ty) < 40) {
         pending = t;
-        attempts++;
     } else {
-        msg = "Click on the yellow square";
+        msg = "Aim at the yellow square";
         msg_col = kWarn;
         dirty = true;
     }
@@ -254,8 +318,8 @@ void Ui::on_cal_click(int x, int y, double t) { // a click is calibration when i
 void Ui::on_tracker_line(const TrackerLine &e, double t) {
     log_seen = true;
     if (e.startup) {
-        accepts_since_start = pre_accepts = 0;
-        cam_fps = 0;
+        accepts_since_start = 0;
+        log_fps = -1;
         cal_stale = false;
         if (!e.version.empty()) et_version = e.version;
     }
@@ -263,31 +327,25 @@ void Ui::on_tracker_line(const TrackerLine &e, double t) {
         test_drop_l += e.drop_l;
         test_drop_r += e.drop_r;
     }
-    if (e.fps >= 0) cam_fps = e.fps;
-    if (e.accept) {
-        accepts_since_start++;
-        pre_accepts += initial;
-    }
-    dirty |= e.accept || e.fps >= 0;
+    if (e.fps >= 0) log_fps = e.fps;
+    if (e.accept) accepts_since_start++;
+    dirty |= e.accept;
     if (!initial && screen == Screen::CAL) on_cal_verdict(e, t);
 }
 
 void Ui::on_cal_verdict(const TrackerLine &e, double t) {
-    if (e.accept && pending == 0) { // accepted, but not a click on the square: a second tap, or one beside it
+    if (e.accept && pending == 0) { // stray accepted click (not on square)
         cal_keep(-1);
         return;
     }
     if (pending == 0 || (!e.accept && e.reject == Reject::NONE)) return;
     pending = 0;
     if (e.accept) {
-        sum_l += acos(std::min(e.lf, 1.0)) / kDeg;
-        sum_r += acos(std::min(e.rf, 1.0)) / kDeg;
-        accepted++;
         fails_here = 0;
         flash_col = kGood;
         flash_t = t;
         if (!cal_keep(cur_target())) {
-            msg = fmt("Accepted (%d/%d)", kept_points(), kCalPositions);
+            msg = fmt("Got it (%d of %d)", kept_points(), kCalPositions);
             msg_col = kGood;
         }
         if (!next_open()) {
@@ -296,31 +354,19 @@ void Ui::on_cal_verdict(const TrackerLine &e, double t) {
         }
     } else {
         switch (e.reject) {
-        case Reject::SLOW:
-            n_slow++;
-            msg = "Too slow, tap quicker";
-            break;
-        case Reject::EYES:
-            n_eyes++;
-            msg = "Eyes moved, keep looking at the dot";
-            break;
-        case Reject::POINTER:
-            n_pointer++;
-            msg = "Hand moved, keep still";
-            break;
-        default:
-            n_other++;
-            msg = "Not accepted, try again";
-            break;
+        case Reject::SLOW: msg = "Too slow. Tap quicker"; break;
+        case Reject::EYES: msg = "Eyes moved. Keep looking at the square"; break;
+        case Reject::POINTER: msg = "Laser moved. Hold steady"; break;
+        default: msg = "Not accepted. Try again"; break;
         }
         msg_col = flash_col = kBad;
         flash_t = t;
-        if (++fails_here >= 6) { // move on, come back later
+        if (++fails_here >= 6) {
             fails_here = 0;
             int before = step;
             next_open();
             if (step != before) {
-                msg = "Skipped, comes back later";
+                msg = "Skipped for now, it comes back later";
                 msg_col = kWarn;
             }
         }
@@ -333,7 +379,7 @@ static_assert(kCalPositions == kTrackerKeeps, "calibrate as many positions as th
 bool Ui::cal_keep(int target) {
     const int dropped = keep_click(cal_kept, target);
     if (dropped < 0 || kept(dropped)) return false;
-    msg = "An extra click pushed out a point, it comes again";
+    msg = "Extra click replaced an earlier square. Repeat it";
     msg_col = kWarn;
     dirty = true;
     return true;
@@ -354,26 +400,50 @@ Ui::Px Ui::cal_target_px() const {
 }
 
 void Ui::go(Screen s) {
+    // Leaving the calibration intro cancels a pending start, except for a look at "?" help.
+    if (screen == Screen::CCAL_INTRO && s != Screen::CCAL_INTRO && s != Screen::INFO && ccal_wait > 0) {
+        ccal_wait = 0;
+        end_capture();
+    }
+    if (!in_ccal_flow(s)) drop_uncalibrated_custom();
+    play_paused = screen == Screen::PLAYING && s == Screen::PLAY_MENU;
+    if (screen == Screen::PLAYING && s != Screen::PLAYING) g_link.send("pstop");
     screen = s;
     dirty = true;
     snap = true;
-    hover.clear();
+    hover = -1;
     clear_armed = 0;
     saved_image.clear();
 }
 
-void Ui::message(const std::string &title, const std::string &text, bool fatal) {
+void Ui::message(const std::string &title, const std::string &text, bool fatal, const std::string &retry_id,
+                 const std::string &retry_label) {
     msg_title = title;
     msg_text = text;
     msg_fatal = fatal;
+    msg_retry_id = retry_id;
+    msg_retry_label = retry_label;
     go(Screen::MESSAGE);
 }
 
 void Ui::start_test() {
     hide_panel();
     test_drop_l = test_drop_r = 0;
+    const LiveTracker l = read_live_tracker();
+    test_st = l.status_ok && l.st.cal_on ? l.st : ShimStatus{};
     g_link.send("test");
     go(Screen::TESTING);
+}
+
+// Calibrated custom tracker bypasses Valve's filter, so use shim loss counters instead of log dropouts.
+void Ui::test_losses(TestResult &r) const {
+    r.drop_l = test_drop_l;
+    r.drop_r = test_drop_r;
+    const LiveTracker lt = read_live_tracker();
+    if (test_st.pid && lt.status_ok && lt.st.pid == test_st.pid) {
+        r.drop_l = static_cast<int>(lt.st.loss_n[0] - test_st.loss_n[0]);
+        r.drop_r = static_cast<int>(lt.st.loss_n[1] - test_st.loss_n[1]);
+    }
 }
 
 void Ui::save() { save_results(res_path, res, inserts); }
@@ -381,10 +451,12 @@ void Ui::save() { save_results(res_path, res, inserts); }
 void Ui::share_image() {
     Canvas c = draw(true);
     std::string dir = home(".") + "/Pictures";
-    mkdir(dir.c_str(), 0755);
+    mkdir_p(dir);
     char name[64];
-    time_t now = time(nullptr);
-    strftime(name, sizeof name, "frame-eyecal-%Y%m%d-%H%M%S.png", localtime(&now));
+    const time_t now = time(nullptr);
+    tm l{};
+    localtime_r(&now, &l);
+    strftime(name, sizeof name, "frame-eyecal-%Y%m%d-%H%M%S.png", &l);
     std::string err = write_png(c, dir + "/" + name);
     saved_ok = err.empty();
     if (saved_ok) {
@@ -399,14 +471,92 @@ void Ui::share_image() {
 void Ui::set_inserts(bool on) {
     if (on == inserts) return;
     inserts = on;
-    if (accepts_since_start > 0) cal_stale = !cal_stale; // calibrated with the other lenses (or back to them)
+    if (accepts_since_start > 0) cal_stale = !cal_stale;
     save();
+    // Prompt calibration if this lens slot has none.
+    if (choice.tracker == Tracker::CUSTOM && custom_why.empty() && ccal_now().created == 0) open_ccal_intro();
     dirty = true;
+}
+
+void Ui::check_update() {
+    if (upd != Upd::CHECKING || !upd_job) {
+        upd = Upd::CHECKING;
+        upd_job = check_latest();
+    }
+    go(Screen::UPDATE);
+}
+
+void Ui::install_update() {
+    if (upd != Upd::AVAILABLE) return;
+    upd = Upd::INSTALLING;
+    upd_since = now_s();
+    upd_job = start_install();
+    printf("installing %s\n", upd_tag.c_str());
+    dirty = true;
+}
+
+void Ui::clear_results() {
+    if (clear_armed == 0) {
+        clear_armed = now_s();
+    } else {
+        res = {};
+        clear_armed = 0;
+        save();
+    }
+    dirty = true;
+}
+
+// Panel must stay hidden so scene keeps focus/gaze and clicks don't trigger calibration.
+void Ui::start_play() {
+    g_link.send(play_opts.line());
+    look_armed = false;
+    hide_panel();
+    go(Screen::PLAYING);
+}
+
+static constexpr double kLookDownDeg = -35, kLookUpDeg = -20;
+
+// Tilt head down past kLookDownDeg to pause to PLAY_MENU (armed once head rises past kLookUpDeg).
+void Ui::play_look() {
+    if (screen != Screen::PLAYING) return;
+    vr::TrackedDevicePose_t pose{};
+    vr::VRSystem()->GetDeviceToAbsoluteTrackingPose(vr::TrackingUniverseStanding, 0, &pose, 1);
+    if (!pose.bPoseIsValid) return;
+    const auto &m = pose.mDeviceToAbsoluteTracking.m;
+    const double pitch = asin(std::clamp(-static_cast<double>(m[1][2]), -1.0, 1.0)) / kDeg;
+    look_armed |= pitch > kLookUpDeg;
+    if (look_armed && pitch < kLookDownDeg) go(Screen::PLAY_MENU);
+}
+
+bool Ui::play_opt(const std::string &id) {
+    const size_t u = id.rfind('_');
+    if (u == std::string::npos || !play_opts.set(id.substr(0, u), atoi(id.c_str() + u + 1))) return false;
+    dirty = true;
+    return true;
+}
+
+void Ui::set_rec_ok(bool ok) {
+    rec_ok = ok;
+    if (!ok) play_opts.mode = PlayMode::CURSOR;
+    dirty = true;
+}
+
+bool Ui::play_act(const std::string &id) {
+    if (id == "play") {
+        set_rec_ok(tracker_record_problem().empty());
+        go(Screen::PLAY_MENU);
+    } else if (id == "play_start") {
+        start_play();
+    } else {
+        return play_opt(id);
+    }
+    return true;
 }
 
 void Ui::act(const std::string &id) {
     if (id == "cal") {
-        go(Screen::CAL_INTRO);
+        if (custom_running()) open_ccal_intro();
+        else go(Screen::CAL_INTRO);
     } else if (id == "test") {
         go(Screen::TEST_INTRO);
     } else if (id == "menu") {
@@ -419,81 +569,78 @@ void Ui::act(const std::string &id) {
         go(Screen::COMPARE);
     } else if (id == "help") {
         go(Screen::HELP);
+    } else if (id == "settings") {
+        go(Screen::SETTINGS);
     } else if (id == "terms") {
+        terms_back = screen;
         go(Screen::TERMS);
-    } else if (id == "ins_yes" || id == "ins_no") {
-        set_inserts(id == "ins_yes");
+    } else if (id == "terms_back") {
+        go(terms_back);
+    } else if (id == "lens_1" || id == "lens_0") {
+        set_inserts(id == "lens_1");
     } else if (id == "share") {
         share_image();
         dirty = true;
     } else if (id == "clear") {
-        if (clear_armed == 0) { // asks for a second press
-            clear_armed = now_s();
-        } else {
-            for (auto &row : res)
-                for (auto &x : row) x = TestResult();
-            last_slot = -1;
-            clear_armed = 0;
-            save();
-        }
-        dirty = true;
+        clear_results();
+    } else if (tracker_act(id) || play_act(id)) {
+    } else if (id == "update") {
+        check_update();
+    } else if (id == "upd_yes") {
+        install_update();
     } else if (id == "cal_start") {
         cal_kept.clear();
-        step = attempts = accepted = fails_here = n_slow = n_eyes = n_pointer = n_other = 0;
-        pending = sum_l = sum_r = 0;
+        step = fails_here = 0;
+        pending = 0;
         cal_start = now_s();
-        msg = "Laser on the square, look at the dot, tap";
+        msg = "Aim at the yellow square, look at its center, tap";
         msg_col = kText;
         go(Screen::CAL);
     }
 }
 
-void Ui::on_scene_line(const std::string &l) { // a message from the scene
+bool Ui::on_play_line(const std::string &l) {
+    if (l.rfind("prec ", 0) == 0) {
+        set_rec_ok(l == "prec ok");
+        if (!rec_ok)
+            printf("playground: no tracker record (%s)\n", l.substr(std::min(l.size(), sizeof "prec no")).c_str());
+        return true;
+    }
+    return false;
+}
+
+void Ui::on_scene_line(const std::string &l) {
     if (l.rfind("hz ", 0) == 0) {
         display_hz = atoi(l.c_str() + 3);
         dirty = true;
-    } else if (l.rfind("pid ", 0) == 0) {
-        // SteamVR gives every app the Frame's default rate (72 Hz) and ignores the OpenXR request; the
-        // per-application setting (VR Settings > Video > Per-Application) is honoured, also live.
-        char key[vr::k_unMaxApplicationKeyLength] = "";
-        vr::VRApplications()->GetApplicationKeyByProcessId(static_cast<uint32_t>(atoi(l.c_str() + 4)), key, sizeof key);
-        vr::EVRSettingsError se = vr::VRSettingsError_None;
-        if (key[0] && vr::VRSettings()->GetFloat(key, "preferredRefreshRate", &se) != rate_hz) {
-            vr::VRSettings()->SetFloat(key, "preferredRefreshRate", rate_hz, &se);
-            printf("set %s preferredRefreshRate %.0f (error %d)\n", key, rate_hz, se);
-        }
     } else if (l.rfind("error ", 0) == 0) {
         std::string e = l.substr(6);
         if (e == kNoEyes)
-            message("Eye tracking is off", "Turn it on in the SteamVR settings, then start Frame-EyeCal again.", true);
-        else message("Cannot start", "The test room failed to start (" + e + "). Start Frame-EyeCal again.", true);
+            message("Eye tracking is off", "Turn it on in the SteamVR settings, then start this app again.", true);
+        else message("Couldn't start", "Something went wrong (" + e + "). Start this app again.", true);
+    } else if (on_play_line(l) || on_ccal_line(l)) {
     } else if (l == "nofocus") {
-        message("Test stopped",
-                "The app lost focus, usually because the SteamVR dashboard opened. Close it and "
-                "test again.",
-                false);
+        message("Test stopped", "The SteamVR menu probably opened. Close it and test again.", false);
     } else if (l.rfind("result", 0) == 0) {
         TestResult r;
-        if (const char *rest = read_measures(l.c_str() + 6, r)) {
-            sscanf(rest, "%d", &r.unsure);
+        if (read_measures(l.c_str() + 6, r)) {
             r.when = static_cast<double>(time(nullptr));
-            r.drop_l = test_drop_l;
-            r.drop_r = test_drop_r;
-            r.app_ver = version.empty() ? "dev" : version;
+            test_losses(r);
+            r.app_ver = saved_version();
             r.et_ver = et_version;
             last = r;
-            last_slot = slot_now();
-            if (last_slot >= 0) {
-                res[last_slot / 2][last_slot % 2] = r;
+            last_reason = count_reason();
+            last_tracker = tracker_now();
+            if (last_reason == NotCounted::NONE) {
+                res[last_tracker][inserts] = r;
                 save();
             }
-            printf("test: accuracy %.2f deg, precision %.2f deg, offset h %.2f v %.2f, valid %.0f%%\n", r.acc, r.prec,
-                   r.bh, r.bv, r.valid);
+            printf("test: %s\n", measures_str(r).c_str());
             go(Screen::TEST_DONE);
         } else {
-            message("No gaze data",
-                    "The test got no gaze at all. Check that the headset sits well and eye tracking "
-                    "is on in the SteamVR settings, then test again.",
+            message("No eye data",
+                    "The test got no eye data at all. Check that the headset sits well and eye tracking is on in "
+                    "the SteamVR settings, then test again.",
                     false);
         }
     }

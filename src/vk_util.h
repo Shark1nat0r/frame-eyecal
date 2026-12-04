@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-inline uint32_t graphics_qfam(VkPhysicalDevice pd) { // the first queue family with graphics, UINT32_MAX if none
+inline uint32_t graphics_qfam(VkPhysicalDevice pd) {
     uint32_t n = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pd, &n, nullptr);
     std::vector<VkQueueFamilyProperties> qfp(n);

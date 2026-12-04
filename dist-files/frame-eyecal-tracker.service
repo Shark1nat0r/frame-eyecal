@@ -1,0 +1,12 @@
+[Unit]
+Description=Frame-EyeCal: keep the custom eye tracker running (swaps Valve's tracker whenever SteamVR starts it)
+
+[Service]
+ExecStart=%h/.local/lib/frame-eyecal/frame-eyecal-tracker.sh watch
+Restart=on-failure
+RestartSec=10
+# Keep spawned tracker running when service stops.
+KillMode=process
+
+[Install]
+WantedBy=default.target

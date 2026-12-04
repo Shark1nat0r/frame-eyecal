@@ -1,4 +1,4 @@
-// Line messages between the panel and the scene process, over a non-blocking socket.
+// Non-blocking line-delimited IPC socket between panel and scene.
 #pragma once
 
 #include <string>
@@ -8,6 +8,6 @@ struct Link {
     int fd = -1;
     std::string buf;
     void send(const std::string &s) const;
-    bool poll(std::vector<std::string> &out); // appends complete lines; false once the other side is gone
+    bool poll(std::vector<std::string> &out); // appends complete lines; false on EOF
 };
 extern Link g_link;
