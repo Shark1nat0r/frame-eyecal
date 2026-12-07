@@ -126,6 +126,7 @@ class Ui {
     void finish_custom_cal();
     void cancel_custom_cal();
     [[nodiscard]] bool custom_running() const { return live.running == Running::CUSTOM; }
+    [[nodiscard]] bool custom_available() const { return custom_why.empty() && live.running != Running::OTHER; }
     [[nodiscard]] int tracker_now() const { return custom_running() ? kCustomTracker : kStockTracker; }
     [[nodiscard]] const StoredCal &ccal_now() const { return ccal[inserts]; }
     [[nodiscard]] TrackerState tracker_now_state() const;

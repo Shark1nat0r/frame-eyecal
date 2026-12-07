@@ -12,3 +12,4 @@ tools/compile-par.sh build/test-obj tests/*.cpp \
 # shellcheck disable=SC2086
 g++ $flags -o build/tests build/test-obj/*.o -lfreetype -lpng16
 build/tests
+tests/tracker_script_test.sh

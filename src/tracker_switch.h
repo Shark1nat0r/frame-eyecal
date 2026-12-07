@@ -56,9 +56,12 @@ bool runs_elsewhere(int pid, const char *bin);
 // A process of this user or another whose comm is exactly name (e.g. "vrserver").
 bool process_running(const char *name);
 
-enum class Running { NONE, STOCK, CUSTOM, OTHER }; // OTHER = non-app LD_PRELOAD
-// environ is NUL-separated /proc/<pid>/environ
-Running classify_tracker(const std::string &maps, const std::string &environ);
+enum class Running { NONE, STOCK, CUSTOM, OTHER }; // OTHER = non-app, non-service LD_PRELOAD
+// Comma-separated basenames of LD_PRELOAD entries in environ that are not in vrserver_environ (empty vrserver_environ
+// means vrserver's environment could not be read, so every entry in environ counts as foreign).
+std::string foreign_preloads(const std::string &environ, const std::string &vrserver_environ = {});
+// environ and vrserver_environ are NUL-separated /proc/<pid>/environ (empty vrserver_environ = unreadable)
+Running classify_tracker(const std::string &maps, const std::string &environ, const std::string &vrserver_environ = {});
 // True if pid is Valve's tracker (r == STOCK) run from an executable other than bin; ours or another tool's never is.
 bool stock_from_elsewhere(Running r, int pid, const char *bin);
 
@@ -68,6 +71,7 @@ struct LiveTracker {
     bool status_ok = false; // status file matches this pid
     ShimStatus st{};
     bool elsewhere = false; // Valve's tracker from a SteamVR outside /opt/steamvr (runs_elsewhere)
+    std::string other_lib; // foreign LD_PRELOAD basename(s) when running == Running::OTHER
 };
 LiveTracker read_live_tracker();
 // Any field the panel shows differs.

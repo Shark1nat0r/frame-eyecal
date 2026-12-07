@@ -6,10 +6,12 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "../shim/shim_proto.h"
 #include "common.h"
@@ -103,9 +105,9 @@ bool stock_from_elsewhere(Running r, int pid, const char *bin) {
 }
 
 bool live_changed(const LiveTracker &a, const LiveTracker &b) {
-    return a.running != b.running || a.elsewhere != b.elsewhere || a.pid != b.pid || a.status_ok != b.status_ok ||
-           a.st.cal_on != b.st.cal_on || a.st.state != b.st.state || strcmp(a.st.conf_id, b.st.conf_id) != 0 ||
-           strcmp(a.st.why, b.st.why) != 0;
+    return a.running != b.running || a.elsewhere != b.elsewhere || a.other_lib != b.other_lib || a.pid != b.pid ||
+           a.status_ok != b.status_ok || a.st.cal_on != b.st.cal_on || a.st.state != b.st.state ||
+           strcmp(a.st.conf_id, b.st.conf_id) != 0 || strcmp(a.st.why, b.st.why) != 0;
 }
 
 TrackerState tracker_state(Tracker chosen, Running running, bool busy, bool failed, bool supported) {
@@ -118,10 +120,65 @@ TrackerState tracker_state(Tracker chosen, Running running, bool busy, bool fail
     return custom ? TrackerState::CUSTOM : TrackerState::STANDARD;
 }
 
-Running classify_tracker(const std::string &maps, const std::string &environ) {
+namespace {
+std::string env_value(const std::string &environ, const char *key) {
+    const size_t klen = strlen(key);
+    size_t pos = 0;
+    while (pos < environ.size()) {
+        const size_t end = environ.find('\0', pos);
+        const size_t len = (end == std::string::npos ? environ.size() : end) - pos;
+        if (len > klen && environ.compare(pos, klen, key) == 0 && environ[pos + klen] == '=')
+            return environ.substr(pos + klen + 1, len - klen - 1);
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    return {};
+}
+
+bool preload_sep(char c) { return c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+std::vector<std::string> split_preload(const std::string &val) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < val.size()) {
+        while (i < val.size() && preload_sep(val[i])) i++;
+        const size_t j = i;
+        while (i < val.size() && !preload_sep(val[i])) i++;
+        if (i > j) out.push_back(val.substr(j, i - j));
+    }
+    return out;
+}
+
+std::string lib_basename(const std::string &path) {
+    size_t end = path.size();
+    while (end > 0 && path[end - 1] == '/') end--;
+    if (end == 0) return path;
+    const size_t slash = path.rfind('/', end - 1);
+    const size_t start = slash == std::string::npos ? 0 : slash + 1;
+    return path.substr(start, end - start);
+}
+} // namespace
+
+std::string foreign_preloads(const std::string &environ, const std::string &vrserver_environ) {
+    const std::vector<std::string> et = split_preload(env_value(environ, "LD_PRELOAD"));
+    if (et.empty()) return {};
+    const std::vector<std::string> vr = split_preload(env_value(vrserver_environ, "LD_PRELOAD"));
+    std::vector<std::string> names;
+    std::string out;
+    for (const std::string &lib : et) {
+        if (std::find(vr.begin(), vr.end(), lib) != vr.end()) continue;
+        const std::string name = lib_basename(lib);
+        if (std::find(names.begin(), names.end(), name) != names.end()) continue;
+        names.push_back(name);
+        if (!out.empty()) out += ", ";
+        out += name;
+    }
+    return out;
+}
+
+Running classify_tracker(const std::string &maps, const std::string &environ, const std::string &vrserver_environ) {
     if (maps.find("frame_eyecal_shim") != std::string::npos) return Running::CUSTOM;
-    if (environ.rfind("LD_PRELOAD=", 0) == 0 || environ.find(std::string("\0LD_PRELOAD=", 12)) != std::string::npos)
-        return Running::OTHER;
+    if (!foreign_preloads(environ, vrserver_environ).empty()) return Running::OTHER;
     return Running::STOCK;
 }
 
@@ -184,20 +241,32 @@ bool read_shim_status(ShimStatus &out) {
 }
 
 LiveTracker read_live_tracker() {
-    // Cache classification once libc is mapped (LD_PRELOADs are already mapped before libc).
+    // Cache classification once libc is mapped (LD_PRELOADs are already mapped before libc), unless vrserver's
+    // environment could not be read to vet LD_PRELOAD (retry next poll).
     static TrackerProc proc;
     static Running running = Running::NONE;
     static bool elsewhere = false;
+    static std::string other_lib;
     const TrackerProc now = find_tracker(proc);
     if (now.pid != proc.pid || now.start != proc.start) {
         proc = {};
         running = Running::NONE;
         elsewhere = false;
+        other_lib.clear();
         if (now.pid) {
             const std::string maps = read_text(fmt("/proc/%d/maps", now.pid));
-            running = classify_tracker(maps, read_text(fmt("/proc/%d/environ", now.pid)));
+            const std::string env = read_text(fmt("/proc/%d/environ", now.pid));
+            std::string vr_env;
+            running = classify_tracker(maps, env);
+            if (running == Running::OTHER) {
+                if (const TrackerProc vr = find_proc("vrserver"); vr.pid)
+                    vr_env = read_text(fmt("/proc/%d/environ", vr.pid));
+                other_lib = foreign_preloads(env, vr_env);
+                if (other_lib.empty()) running = Running::STOCK;
+            }
             elsewhere = stock_from_elsewhere(running, now.pid, kTrackerBin);
-            if (maps.find("/libc.so") != std::string::npos) proc = now;
+            const bool uncertain = running == Running::OTHER && vr_env.empty();
+            if (!uncertain && maps.find("/libc.so") != std::string::npos) proc = now;
         }
     }
     LiveTracker l;
@@ -205,6 +274,7 @@ LiveTracker read_live_tracker() {
     if (!l.pid) return l;
     l.running = running;
     l.elsewhere = elsewhere;
+    l.other_lib = other_lib;
     l.status_ok = l.running == Running::CUSTOM && read_shim_status(l.st) && l.st.pid == l.pid;
     return l;
 }

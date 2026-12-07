@@ -610,7 +610,7 @@ void Ui::draw_settings(Canvas &c) {
     tracker_row(c, 148, x0, x1);
     lens(c, 246, x0, x1);
     int y = 344;
-    if (choice.tracker == Tracker::CUSTOM && custom_why.empty()) {
+    if (choice.tracker == Tracker::CUSTOM && custom_available()) {
         toggle_row(c, y, x0, x1, "Auto recenter", "Prompts to look at a dot if fit changes", "rc", choice.recentre,
                    "Off", "On");
         y += 98;
@@ -697,11 +697,12 @@ void Ui::draw_custom_card(Canvas &c) {
     if (!usable) c.para(custom_why, y + 18, 3, kWarn, rm, kRx0 + 24);
     else if (calibrated) c.text("Calibrated " + date_str(cal.created), kRx0 + 24, y + 18, 3, kGood, false);
     else c.text("Needs calibration (~35 s)", kRx0 + 24, y + 18, 3, kDim, false);
+    const bool avail = custom_available();
     std::string l = calibrated ? "Use custom" : "Calibrate to use";
     // do_start refuses to replace another app's LD_PRELOAD tracker
-    Kind k = usable && live.running != Running::OTHER ? Kind::PRIMARY : Kind::DISABLED;
+    Kind k = avail ? Kind::PRIMARY : Kind::DISABLED;
     if (custom) {
-        if (!usable) {
+        if (!avail) {
             l = "Paused";
             k = Kind::DISABLED;
         } else if (custom_running()) {
@@ -724,9 +725,21 @@ void Ui::draw_tracker(Canvas &c) {
     draw_stock_card(c);
     draw_custom_card(c);
     int y = kCardBottom + 24;
-    if (!sw_err.empty()) y = c.para("Switch failed: " + sw_err, y, 3, kBad, kCardMargin) + 6;
-    else if (live.running == Running::OTHER)
-        y = c.para("Another app's eye tracker is running. Frame-EyeCal leaves it alone.", y, 3, kWarn, kCardMargin) + 6;
+    if (!sw_err.empty()) {
+        y = c.para("Switch failed: " + sw_err, y, 3, kBad, kCardMargin) + 6;
+    } else if (live.running == Running::OTHER) {
+        std::string lib = live.other_lib;
+        if (lib.size() > 60) {
+            size_t n = 57;
+            while (n > 0 && (static_cast<unsigned char>(lib[n]) & 0xc0U) == 0x80U) n--;
+            lib.resize(n);
+            lib += "...";
+        }
+        const std::string who = lib.empty() ? "" : " (" + lib + ")";
+        y = c.para("Another app's eye tracker is running" + who + ". Frame-EyeCal leaves it alone.", y, 3, kWarn,
+                   kCardMargin) +
+            6;
+    }
     if (custom_running())
         c.para("Reporting an eye tracking bug to Valve? Switch to Standard first to check if it still happens.", y, 3,
                kDim, kCardMargin);

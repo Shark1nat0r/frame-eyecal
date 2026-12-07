@@ -29,28 +29,102 @@ proc_start() {
     read -r -a s <<<"$s"
     START=${s[19]}
 }
-# Sets KIND to ours, foreign (another tool's LD_PRELOAD: leave it alone), elsewhere (Valve's tracker from a SteamVR
-# outside /opt/steamvr, a build this app never checked: leave it alone) or stock; false if the process is gone.
+# Reads LD_PRELOAD from NUL-separated environ file $1 into PRELOAD; false if the file cannot be read or is empty.
+env_preload() {
+    local kv seen=0
+    PRELOAD=""
+    [ -r "$1" ] || return 1
+    while IFS= read -r -d '' kv || [ -n "$kv" ]; do
+        seen=1
+        if [[ $kv == LD_PRELOAD=* ]]; then
+            PRELOAD=${kv#LD_PRELOAD=}
+            return 0
+        fi
+    done <"$1" 2>/dev/null
+    [ "$seen" = 1 ]
+}
+# Splits LD_PRELOAD value $1 into non-empty tokens in PRELOAD_LIBS (ld.so splits on ':' and whitespace).
+split_preload() {
+    local val=${1//:/ }
+    PRELOAD_LIBS=()
+    IFS=$' \t\n\r' read -r -d '' -a PRELOAD_LIBS <<<"$val" || true
+}
+# True if $1 equals any of the remaining arguments.
+in_list() {
+    local needle=$1 item
+    shift
+    for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
+    return 1
+}
+# Sets FOREIGN_LIBS to comma-separated basenames of LD_PRELOAD entries in $1 not in $2 (if $2 cannot be read, every
+# entry in $1 counts as foreign and FOREIGN_UNCERTAIN=1).
+foreign_preloads() {
+    FOREIGN_LIBS=""
+    FOREIGN_UNCERTAIN=0
+    env_preload "$1" || return 0
+    split_preload "$PRELOAD"
+    local et=("${PRELOAD_LIBS[@]}") vr=()
+    [ "${#et[@]}" -gt 0 ] || return 0
+    if [ -n "${2:-}" ] && env_preload "$2"; then
+        split_preload "$PRELOAD"
+        vr=("${PRELOAD_LIBS[@]}")
+    else
+        FOREIGN_UNCERTAIN=1
+    fi
+    local names=() lib name
+    for lib in "${et[@]}"; do
+        in_list "$lib" "${vr[@]}" && continue
+        name=$lib
+        while [[ $name == */ ]]; do name=${name%/}; done
+        name=${name##*/}
+        [ -n "$name" ] || name=$lib
+        in_list "$name" "${names[@]}" && continue
+        names+=("$name")
+        FOREIGN_LIBS="${FOREIGN_LIBS:+$FOREIGN_LIBS, }$name"
+    done
+}
+# Sets KIND to ours, foreign (another tool's LD_PRELOAD not shared with vrserver: leave it alone), elsewhere (Valve's
+# tracker from a SteamVR outside /opt/steamvr, a build this app never checked: leave it alone) or stock; sets KIND_LIB
+# to the foreign library basename(s); false if the process is gone.
 # Cached by pid and start time: what a process preloads is fixed when it starts, and reading maps takes the
 # tracker's mmap lock.
 declare -A KINDS=()
+declare -A KIND_LIBS=()
 kind() {
     proc_start "$1" || return 1
-    local key=$1:$START kv
+    local key=$1:$START vr_pid vr_env=""
     KIND=${KINDS[$key]:-}
-    [ -n "$KIND" ] && return 0
+    if [ -n "$KIND" ]; then
+        KIND_LIB=${KIND_LIBS[$key]:-}
+        return 0
+    fi
     KIND=stock
+    KIND_LIB=""
+    FOREIGN_UNCERTAIN=0
     if grep -q frame_eyecal_shim /proc/"$1"/maps 2>/dev/null; then
         KIND=ours
     else
-        while IFS= read -r -d '' kv; do [[ $kv == LD_PRELOAD=* ]] && KIND=foreign && break; done 2>/dev/null \
-            </proc/"$1"/environ
+        if env_preload /proc/"$1"/environ && [ -n "$PRELOAD" ]; then
+            vr_pid=$(pgrep -x vrserver | head -n 1)
+            [ -n "$vr_pid" ] && vr_env=/proc/$vr_pid/environ
+            foreign_preloads /proc/"$1"/environ "$vr_env"
+            if [ -n "$FOREIGN_LIBS" ]; then
+                KIND=foreign
+                KIND_LIB=$FOREIGN_LIBS
+            fi
+        fi
         # -ef compares device and inode without a fork; an unreadable exe also counts as elsewhere
         [ "$KIND" = stock ] && ! [ /proc/"$1"/exe -ef "$BIN/eyetracking" ] && KIND=elsewhere
     fi
     proc_start "$1" || return 1 # gone while reading: its files were empty
-    [ "${#KINDS[@]}" -lt 64 ] || KINDS=()
-    KINDS[$key]=$KIND
+    if [ "$FOREIGN_UNCERTAIN" = 0 ]; then
+        [ "${#KINDS[@]}" -lt 64 ] || {
+            KINDS=()
+            KIND_LIBS=()
+        }
+        KINDS[$key]=$KIND
+        KIND_LIBS[$key]=$KIND_LIB
+    fi
 }
 ours() { [ -n "${1:-}" ] && kind "$1" && [ "$KIND" = ours ]; }
 foreign() { [ -n "${1:-}" ] && kind "$1" && [ "$KIND" = foreign ]; }
@@ -129,7 +203,7 @@ do_start() {
         }
     fi
     any foreign && {
-        echo "Another app's eye tracker is running. Leaving it alone."
+        echo "Another app's eye tracker is running${KIND_LIB:+ ($KIND_LIB)}. Leaving it alone."
         return 1
     }
     any elsewhere && {
@@ -229,7 +303,7 @@ status_line() {
         kind "$p" || continue
         case $KIND in
         ours) line="$line; custom tracker, pid $p" ;;
-        foreign) line="$line; another tool's tracker, pid $p" ;;
+        foreign) line="$line; another tool's tracker${KIND_LIB:+ ($KIND_LIB)}, pid $p" ;;
         elsewhere) line="$line; Valve's tracker from another SteamVR folder, pid $p" ;;
         *) line="$line; Valve's tracker, pid $p" ;;
         esac
@@ -324,6 +398,8 @@ do_watch() {
     done
 }
 
+[ "${BASH_SOURCE[0]}" = "$0" ] || return 0
+
 case "${1:-}" in
 status)
     status_line
@@ -344,6 +420,7 @@ _spawn)
     load_env
     export FRAME_EYECAL_CONF="$CONF"
     mapfile -d '' -t args <"$RUN/cmdline"
+    # Intentionally replaces any inherited service-wide LD_PRELOAD (e.g. camera tap); _spawn_stock restores it.
     LD_PRELOAD=$SHIM setsid nohup taskset -c 0,1 "$BIN/eyetracking" "${args[@]:1}" >>"$out" 2>&1 </dev/null &
     ;;
 _spawn_stock)

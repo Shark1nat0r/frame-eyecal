@@ -23,12 +23,17 @@ template <class D> void Ui::preview_tracker(D &dump) {
     screen = Screen::TRACKER;
     dump("tracker_stock");
     live.running = Running::OTHER;
+    live.other_lib = "other_shim.so";
     ccal[0].created = 1795000000;
     dump("tracker_other");
+    choice.tracker = Tracker::CUSTOM;
+    dump("tracker_other_custom");
     screen = Screen::SETTINGS;
     dump("settings_other");
+    choice.tracker = Tracker::STOCK;
     screen = Screen::TRACKER;
     live.running = Running::NONE;
+    live.other_lib.clear();
     ccal[0].created = 0;
     sw_job = std::make_shared<Job>();
     choice.tracker = Tracker::CUSTOM;

@@ -57,7 +57,7 @@ void Ui::load_custom() {
         ccal[i].runs = {}; // raw frames matter only to a refit, which load_and_refit just did
     }
     applied = choice;
-    if (choice.tracker == Tracker::CUSTOM && custom_why.empty() && ccal_now().created == 0)
+    if (choice.tracker == Tracker::CUSTOM && custom_available() && ccal_now().created == 0)
         choice.tracker = Tracker::STOCK;
     if (!lost.empty()) cal_lost_message(lost);
     sw_to = choice.tracker;
@@ -185,7 +185,7 @@ void Ui::poll_ccal_start(double t) {
 }
 
 void Ui::choose_tracker(Tracker t) {
-    if (sw_job || (t == Tracker::CUSTOM && (!custom_why.empty() || live.running == Running::OTHER))) return;
+    if (sw_job || (t == Tracker::CUSTOM && !custom_available())) return;
     choice.tracker = t;
     sw_err.clear();
     dirty = true;
@@ -251,7 +251,7 @@ bool Ui::tracker_act(const std::string &id) {
 }
 
 void Ui::start_custom_cal() {
-    if (ccal_wait > 0 || !custom_why.empty()) return;
+    if (ccal_wait > 0 || !custom_available()) return;
     go(Screen::CCAL_INTRO); // handles retry from CCAL_DONE
     cdots.clear();
     if (choice.tracker == Tracker::STOCK && !custom_running() && !sw_job) {

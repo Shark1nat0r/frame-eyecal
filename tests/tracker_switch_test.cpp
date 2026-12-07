@@ -87,6 +87,9 @@ TEST(live_changed_compares_the_shown_fields) {
     b = a;
     b.elsewhere = true;
     CHECK(live_changed(a, b));
+    b = a;
+    b.other_lib = "other_shim.so";
+    CHECK(live_changed(a, b));
 }
 
 TEST(runs_elsewhere_compares_the_running_executable) {
@@ -166,14 +169,53 @@ TEST(custom_supported_only_on_its_build) {
 }
 
 TEST(classify_running_tracker) {
-    const std::string env_plain("HOME=/home/steamos\0PATH=/usr/bin\0", 33);
-    const std::string env_pre("HOME=/home/steamos\0LD_PRELOAD=/home/steamos/other-tool/other_shim.so\0", 69);
-    CHECK(classify_tracker("7f00-7f10 r-xp 0 00:00 0 /usr/lib/libc.so.6\n", env_plain) == Running::STOCK);
+    using namespace std::string_literals;
+    const std::string env_plain = "HOME=/home/steamos\0PATH=/usr/bin\0"s;
+    const std::string env_empty_pre = "HOME=/home/steamos\0LD_PRELOAD=\0"s;
+    const std::string env_ws_pre = "HOME=/home/steamos\0LD_PRELOAD= : \t \0"s;
+    const std::string env_camtap =
+        "HOME=/home/steamos\0LD_PRELOAD=/home/steamos/.local/share/frame-hand-tracking/lib/libfht_camtap.so\0"s;
+    const std::string env_pre = "HOME=/home/steamos\0LD_PRELOAD=/home/steamos/other-tool/other_shim.so\0"s;
+    const std::string env_both_space =
+        "HOME=/home/steamos\0LD_PRELOAD=/home/steamos/.local/share/frame-hand-tracking/lib/libfht_camtap.so "
+        "/opt/other/eye_mod.so\0"s;
+    const std::string env_both_colon = "LD_PRELOAD=/a/one.so:/b/two.so:/c/one.so\0"s;
+    const std::string vr_colon = "HOME=/home/steamos\0LD_PRELOAD=/b/two.so /a/one.so\0"s;
+    const std::string libc_map = "7f00-7f10 r-xp 0 00:00 0 /usr/lib/libc.so.6\n";
+
+    CHECK(classify_tracker(libc_map, env_plain) == Running::STOCK);
+    CHECK(classify_tracker(libc_map, env_empty_pre) == Running::STOCK);
+    CHECK(classify_tracker(libc_map, env_ws_pre) == Running::STOCK);
     CHECK(classify_tracker("7f00-7f10 r-xp 0 00:00 0 /home/steamos/.local/lib/frame-eyecal/frame_eyecal_shim.so\n",
                            env_pre) == Running::CUSTOM);
-    CHECK(classify_tracker("7f00-7f10 r-xp 0 00:00 0 /home/steamos/other-tool/other_shim.so\n", env_pre) ==
-          Running::OTHER);
-    CHECK(classify_tracker("", std::string("LD_PRELOAD=/x.so\0", 17)) == Running::OTHER);
+
+    // Without vrserver's environment (unreadable): cautious OTHER with all preloaded basenames.
+    CHECK(classify_tracker(libc_map, env_pre) == Running::OTHER);
+    CHECK(foreign_preloads(env_pre) == "other_shim.so");
+    CHECK(classify_tracker(libc_map, env_camtap) == Running::OTHER);
+    CHECK(foreign_preloads(env_camtap) == "libfht_camtap.so");
+    CHECK(classify_tracker("", "LD_PRELOAD=/x.so\0"s) == Running::OTHER);
+
+    // Same LD_PRELOAD on vrserver (service-wide mod such as UmeFrame): treated as STOCK.
+    CHECK(classify_tracker(libc_map, env_camtap, env_camtap) == Running::STOCK);
+    CHECK(foreign_preloads(env_camtap, env_camtap).empty());
+
+    // vrserver readable without LD_PRELOAD: eyetracking's LD_PRELOAD is still OTHER.
+    CHECK(classify_tracker(libc_map, env_pre, env_plain) == Running::OTHER);
+    CHECK(foreign_preloads(env_pre, env_plain) == "other_shim.so");
+
+    // Service-wide lib plus an extra tracker-only lib (space-separated): only the extra one is foreign.
+    CHECK(classify_tracker(libc_map, env_both_space, env_camtap) == Running::OTHER);
+    CHECK(foreign_preloads(env_both_space, env_camtap) == "eye_mod.so");
+
+    // Colon vs space separators, order independence, and different paths with same basename.
+    CHECK(classify_tracker(libc_map, env_both_colon, vr_colon) == Running::OTHER);
+    CHECK(foreign_preloads(env_both_colon, vr_colon) == "one.so");
+    CHECK(foreign_preloads(env_both_colon, env_plain) == "one.so, two.so");
+
+    // Prefix-similar env var name and trailing slashes.
+    CHECK(classify_tracker(libc_map, "HOME=/home/steamos\0LD_PRELOAD_EXTRA=/x.so\0"s, env_plain) == Running::STOCK);
+    CHECK(foreign_preloads("LD_PRELOAD=/a/foo.so/ : ///\0"s, env_plain) == "foo.so, ///");
 }
 
 namespace {

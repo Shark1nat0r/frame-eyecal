@@ -474,7 +474,7 @@ void Ui::set_inserts(bool on) {
     if (accepts_since_start > 0) cal_stale = !cal_stale;
     save();
     // Prompt calibration if this lens slot has none.
-    if (choice.tracker == Tracker::CUSTOM && custom_why.empty() && ccal_now().created == 0) open_ccal_intro();
+    if (choice.tracker == Tracker::CUSTOM && custom_available() && ccal_now().created == 0) open_ccal_intro();
     dirty = true;
 }
 
