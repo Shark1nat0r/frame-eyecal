@@ -421,6 +421,223 @@ static void test_single_eye(void) {
     g_conf.tier = k_tier_def;
 }
 
+// Sets the pupils for the base gaze + (dyaw, dpitch)
+static void cam_gaze(const float base[2][2], double dyaw, double dpitch, float eo[2][NET_N]) {
+    for (int e = 0; e < 2; e++) {
+        GmOut o, q;
+        float *x = eo[e];
+        memcpy(&x[NET_PX], base[e], sizeof base[e]);
+        tier_eye_gaze(&g_sn, e, x, &o);
+        const double ty = o.yaw + dyaw, tp = o.pitch + dpitch;
+        for (int it = 0; it < 12; it++) {   // Newton with a numeric Jacobian
+            const float h = 1e-3f, p0 = x[NET_PX], p1 = x[NET_PY];
+            double J[2][2];
+            tier_eye_gaze(&g_sn, e, x, &o);
+            for (int k = 0; k < 2; k++) {
+                x[NET_PX + k] += h;
+                tier_eye_gaze(&g_sn, e, x, &q);
+                x[NET_PX] = p0; x[NET_PY] = p1;
+                J[0][k] = (q.yaw - o.yaw) / h; J[1][k] = (q.pitch - o.pitch) / h;
+            }
+            const double det = J[0][0] * J[1][1] - J[0][1] * J[1][0], ry = ty - o.yaw, rp = tp - o.pitch;
+            x[NET_PX] = p0 + (float)((J[1][1] * ry - J[0][1] * rp) / det);
+            x[NET_PY] = p1 + (float)((J[0][0] * rp - J[1][0] * ry) / det);
+        }
+    }
+}
+typedef struct { int n; TierOut pre, o; double lv, dio; } Early;   // n: frames after reopening until the output moved
+// Both eyes closed for 11 frames (150 ms), reopening at openness `open` with the gaze moved
+static Early early_blink(const char *conf, double dyaw, double dpitch, float open) {
+    float eo[2][NET_N], base[2][2], om[2] = {0, 0};
+    tier_env(eo, 0, 0.75f);
+    if (conf) CHECK(tier_parse(conf, &g_conf.tier, om) == 1, "  conf: %s", conf);
+    for (int e = 0; e < 2; e++) memcpy(base[e], &eo[e][NET_PX], sizeof base[e]);
+    const float *eop[2] = {eo[0], eo[1]};
+    double tf = 1200.0;
+    run(eop, &tf, 72);
+    Early r = {0};
+    tier_out_read(&r.pre);
+    eo[0][NET_OPEN] = 0.10f;
+    eo[1][NET_OPEN] = 0.10f;
+    run(eop, &tf, 11);
+    r.lv = g_ts.lv[0]; r.dio = g_ts.dio;
+    cam_gaze(base, dyaw, dpitch, eo);
+    eo[0][NET_OPEN] = eo[1][NET_OPEN] = open;
+    for (r.n = 0; r.n < 40; r.n++) {
+        run(eop, &tf, 1);
+        tier_out_read(&r.o);
+        if (!near_out(&r.o, &r.pre)) break;
+    }
+    r.lv -= g_ts.lv[0]; r.dio -= g_ts.dio;
+    return r;
+}
+static void test_early_release(void) {
+    const char *const off = "early 180 0";
+    static const struct { double yaw, pitch; } k_move[] = {{13, 0}, {-13, 0}, {0, 13}, {0, -13}};
+    Early r;
+    for (int k = 0; k < 4; k++) {   // lid 0.15 below its level: the limit is 4 + 40 * 0.15 = 10 deg
+        r = early_blink(NULL, k_move[k].yaw, k_move[k].pitch, 0.60f);
+        CHECK(r.n == 0 && hypot(r.o.yaw - r.pre.yaw - k_move[k].yaw, r.o.pitch - r.pre.pitch - k_move[k].pitch) < 1.5 && g_ts.holding,
+              "blink + move %+.0f / %+.0f deg: live gaze on the 1st open frame (%d)", k_move[k].yaw, k_move[k].pitch, r.n);
+        CHECK(r.lv == 0 && r.dio == 0 && !g_ts.used[0], "  openness baseline, distance and eye use still on the normal hold");
+    }
+    const Early slow = early_blink(off, 13, 0, 0.60f), still = early_blink(NULL, 2, 0, 0.60f), pulled = early_blink(NULL, 0, -8, 0.60f);
+    CHECK(slow.n >= 4 && still.n == slow.n && pulled.n == slow.n, "switched off, a 2 deg move, or 8 deg down with a low lid: the normal hold (%d, %d, %d)",
+          slow.n, still.n, pulled.n);
+    const Early up6 = early_blink(NULL, 0, 6, 0.60f), side8 = early_blink(NULL, 8, 0, 0.60f);
+    CHECK(up6.n == 0 && side8.n == 0, "6 deg up or 8 deg sideways with a low lid: released on 1st open frame (%d, %d)", up6.n, side8.n);
+    const Early low_mv = early_blink(NULL, 0, -20, 0.47f), low_pull = early_blink(NULL, 0, -12, 0.47f);
+    CHECK(low_mv.n == 0 && low_pull.n > 0, "reopening at open_min (0.47 < reopen_min 0.50): 20 deg down released (%d), 12 deg lid pull held (%d)",
+          low_mv.n, low_pull.n);
+    r = early_blink(NULL, 0, -8, 0.75f);
+    CHECK(r.n == 0, "8 deg down with the lid fully open: released (%d)", r.n);
+    {
+        float eo2[2][NET_N], b2[2][2];
+        tier_env(eo2, 0, 0.75f);
+        for (int e = 0; e < 2; e++) memcpy(b2[e], &eo2[e][NET_PX], sizeof b2[e]);
+        const float *eop2[2] = {eo2[0], eo2[1]};
+        double t2 = 1260.0;
+        run(eop2, &t2, 72);
+        TierOut p2 = {0}, q2 = {0};
+        tier_out_read(&p2);
+        eo2[0][NET_OPEN] = eo2[1][NET_OPEN] = 0.10f;
+        run(eop2, &t2, 42);   // 0.58 s > max_s (0.5 s), < TIER_CLOSED_MAX_S (1.0 s)
+        cam_gaze(b2, 0, 15, eo2);
+        eo2[0][NET_OPEN] = eo2[1][NET_OPEN] = 0.60f;
+        run(eop2, &t2, 1);
+        tier_out_read(&q2);
+        CHECK(!g_ts.holding && fabs(q2.pitch - p2.pitch - 15) < 1.5, "double-eye closure past max_s (0.58 s): released on 1st open frame (%+.1f deg)",
+              q2.pitch - p2.pitch);
+    }
+    g_conf.tier = k_tier_def;
+
+    // The pull of a reopening lid on a still blink (as recorded: weaker as the lid opens) never reaches the output
+    float eo[2][NET_N], base[2][2];
+    tier_env(eo, 0, 0.75f);
+    for (int e = 0; e < 2; e++) memcpy(base[e], &eo[e][NET_PX], sizeof base[e]);
+    const float *eop[2] = {eo[0], eo[1]};
+    static const struct { double pitch; float open; } k_pull[] = {{-12, 0.51f}, {-8, 0.58f}, {-5, 0.64f}, {-2, 0.68f}};
+    double tf = 1300.0, worst = 0;
+    TierOut pre = {0}, o = {0};
+    run(eop, &tf, 72);
+    tier_out_read(&pre);
+    for (int i = 0; i < 40; i++) {
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = i < 11 ? 0.10f : i < 15 ? k_pull[i - 11].open : 0.70f;
+        cam_gaze(base, 0, i < 11 ? -15 : i < 15 ? k_pull[i - 11].pitch : 0, eo);
+        run(eop, &tf, 1);
+        tier_out_read(&o);
+        worst = fmax(worst, hypot(o.yaw - pre.yaw, o.pitch - pre.pitch));
+    }
+    CHECK(worst < 0.01, "still blink with the lid pulling the gaze down: output steady (%.3f deg)", worst);
+
+    r = early_blink(NULL, 13, 0, 0.60f);
+    tf = g_ts.t + 1 / 72.0;
+    for (int e = 0; e < 2; e++) { memcpy(&eo[e][NET_PX], base[e], sizeof base[e]); eo[e][NET_OPEN] = 0.10f; }
+    run(eop, &tf, 5);
+    tier_out_read(&o);
+    CHECK(g_ts.holding && !g_ts.early && near_out(&o, &r.o), "closed again after an early release: the new gaze held");
+
+    // Flicker just above open_min (0.48 < reopen_min 0.50) with a wild pupil
+    tier_env(eo, 0, 0.75f);
+    tf = 1400.0;
+    run(eop, &tf, 72);
+    tier_out_read(&pre);
+    const double t_closed = tf;
+    int flick_ok = 1;
+    for (int k = 0; k < 4; k++) {
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.10f;
+        run(eop, &tf, 25);
+        tier_out_read(&o);
+        flick_ok &= near_out(&o, &pre);
+        cam_gaze(base, 12, 8, eo);
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.48f;
+        run(eop, &tf, 1);
+    }
+    eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.10f;
+    run(eop, &tf, 25);
+    tier_out_read(&o);
+    CHECK(flick_ok && near_out(&o, &pre), "closed lids flickering open for a frame: the gaze from before the closure held");
+    CHECK(o.t - t_closed <= TIER_CLOSED_MAX_S + 0.02, "  and not renewed past the cap (last output %.2f s after closing)", o.t - t_closed);
+
+    r = early_blink(NULL, 13, 0, 0.60f);
+    cam_gaze(base, 14, 0, eo);
+    eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.60f;
+    tf = g_ts.t + 1 / 72.0;
+    run(eop, &tf, 1);
+    tier_out_read(&o);
+    CHECK(g_ts.holding && fabs(o.yaw - r.o.yaw - 1) < 0.2, "1 deg more on the next frame of the hold: followed (%+.2f deg)", o.yaw - r.o.yaw);
+
+    tier_env(eo, 0, 0.75f);
+    tf = 1350.0;
+    run(eop, &tf, 72);
+    eo[0][NET_OPEN] = 0.10f;
+    run(eop, &tf, 11);
+    cam_gaze(base, 10, 0, eo);
+    eo[0][NET_OPEN] = 0.75f;
+    run(eop, &tf, 2);
+    const int released = g_ts.early;
+    eo[1][NET_OPEN] = 0.60f;
+    while (g_ts.eg[0].holding) run(eop, &tf, 1);
+    cam_gaze(base, 10, -8, eo);
+    tier_out_read(&pre);
+    run(eop, &tf, 2);
+    tier_out_read(&o);
+    CHECK(released && g_ts.holding && g_ts.early && !near_out(&o, &pre), "blink of one eye released, then only the other lid's dip: stays live");
+
+    // Half blink: a lid dip without a closure; the limit is 10 deg here too
+    static const struct { double yaw, pitch; int freed; } k_dip[] = {{13, 0, 1}, {0, -13, 1}, {0, -8, 0}, {2, 0, 0}};
+    for (int k = 0; k < 4; k++) {
+        tier_env(eo, 0, 0.75f);
+        tf = 1400.0 + 30 * k;
+        run(eop, &tf, 72);
+        tier_out_read(&pre);
+        cam_gaze(base, k_dip[k].yaw, k_dip[k].pitch, eo);
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.60f;
+        run(eop, &tf, k_dip[k].freed ? 1 : 5);
+        tier_out_read(&o);
+        CHECK(g_ts.holding && near_out(&o, &pre) == !k_dip[k].freed, "half blink, move %+.0f / %+.0f deg: %s", k_dip[k].yaw, k_dip[k].pitch,
+              k_dip[k].freed ? "released at once" : "held");
+    }
+
+    for (int off_ = 0; off_ < 2; off_++) {
+        tier_env(eo, 0, 0.75f);
+        if (off_) tier_parse(off, &g_conf.tier, (float[2]){0, 0});
+        tf = 1560.0 + 20 * off_;
+        run(eop, &tf, 72);
+        tier_out_read(&pre);
+        cam_gaze(base, 0, -13, eo);
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.60f;
+        run(eop, &tf, 6);
+        tier_out_read(&o);
+        const int live = !near_out(&o, &pre);
+        eo[0][NET_OPEN] = eo[1][NET_OPEN] = 0.10f;
+        run(eop, &tf, 3);
+        tier_out_read(&o);
+        CHECK(live == !off_ && near_out(&o, &pre), "slowly closing lid%s: %s, then closed: gaze from before held", off_ ? ", early off" : "", live ? "released" : "held");
+    }
+
+    double yaw[2][30];
+    for (int k = 0; k < 2; k++) {
+        float om[2] = {0, 0};
+        tier_env(eo, 0, 0.75f);
+        if (k) tier_parse(off, &g_conf.tier, om);
+        tf = 1500.0;
+        run(eop, &tf, 72);
+        eo[0][NET_OPEN] = 0.10f;
+        run(eop, &tf, 60);
+        cam_gaze(base, 13, 0, eo);
+        for (int i = 0; i < 30; i++) {
+            eo[0][NET_OPEN] = 0.70f;
+            eo[1][NET_OPEN] = i < 6 ? 0.60f : 0.75f;   // the open eye dips along
+            run(eop, &tf, 1);
+            tier_out_read(&o);
+            yaw[k][i] = o.yaw;
+        }
+    }
+    CHECK(!memcmp(yaw[0], yaw[1], sizeof yaw[0]), "end of a wink past max_s: same output as without early release");
+    g_conf.tier = k_tier_def;
+}
+
 // Both eyes excluded: closed lids keep the pre-closure gaze for at most TIER_CLOSED_MAX_S, then Valve's record;
 // the same bound ends a tracking loss with the eyes open (NaN pupils: lifted or slipped headset).
 static void test_both_excluded(void) {
@@ -644,6 +861,26 @@ static void test_solve_fail_blink(void) {
     CHECK(!stale, "solve failing 2 s with the eyes open, then a blink: the 2 s old gaze is not held");
 }
 
+// The same loss, then a one-frame flicker of the lids and a gaze elsewhere: no hold is running that could end early
+static void test_solve_fail_flicker(void) {
+    static Lift L;
+    lift_setup(&L, 6);
+    float base[2][2];
+    for (int e = 0; e < 2; e++) memcpy(base[e], &L.eo[e][NET_PX], sizeof base[e]);
+    for (int i = 0; i < 72 * 1.5; i++, L.tf += 1.0 / 72) {
+        lift_pup(&L, PUP_GONE);
+        L.eo[0][NET_OPEN] = L.eo[1][NET_OPEN] = 0.75f;
+        tier_frame(L.eop, L.tf, 1);
+    }
+    L.eo[0][NET_OPEN] = L.eo[1][NET_OPEN] = 0.10f;
+    run(L.eop, &L.tf, 1);
+    cam_gaze(base, 13, 0, L.eo);
+    L.eo[0][NET_OPEN] = L.eo[1][NET_OPEN] = 0.60f;
+    const double fresh_t = g_ts.fresh_t;
+    run(L.eop, &L.tf, 3);
+    CHECK(g_ts.holding && g_ts.fresh_t == fresh_t, "solve failing 1.5 s, then a lid flicker: no early release");
+}
+
 // One eye's pupil lost after a frame without gaze or hold: a closing lid in either eye re-arms
 static void test_one_pupil_lost(void) {
     static Lift L;
@@ -821,12 +1058,14 @@ int main(int argc, char **argv) {
     test_vergence();
     test_open_min_lv();
     test_single_eye();
+    test_early_release();
     test_both_excluded();
     test_long_closure();
     test_lift_replay();
     test_slow_blink();
     test_pupil_flicker();
     test_solve_fail_blink();
+    test_solve_fail_flicker();
     test_one_pupil_lost();
     test_side_pupils();
     test_offset_beyond_limit();

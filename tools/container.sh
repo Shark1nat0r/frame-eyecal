@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Helpers for running in the arm64 build image (sourced by build.sh and preview.sh from the repo root).
+# Helpers for running in the build image, which cross-compiles for arm64 (sourced by build.sh and preview.sh from the repo root).
 
 need_arm64() {
     [ "$(uname -m)" = aarch64 ] || [ -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ] || {
@@ -8,18 +8,18 @@ need_arm64() {
     }
 }
 
-# in_build_image OWNED [PODMAN_OPTION...] -- COMMAND...
-# Runs COMMAND in frame-eyecal-build with the repo at /src, then gives OWNED (written as root) back to the user.
+# The image runs on this machine's own architecture. Always passed to podman: without it a cached base image of another
+# architecture is used silently.
+host_arch() { podman info --format '{{.Host.Arch}}'; }
+
+# in_build_image [PODMAN_OPTION...] -- COMMAND...
+# Runs COMMAND in frame-eyecal-build with the repo at /src. Rootless podman: files it writes belong to the user.
 in_build_image() {
-    local owned=$1 opts=()
-    shift
+    local opts=()
     while [ "$1" != -- ]; do
         opts+=("$1")
         shift
     done
     shift
-    local rc=0
-    sudo podman run --rm --arch arm64 -v "$PWD":/src:Z -w /src "${opts[@]}" frame-eyecal-build "$@" || rc=$?
-    sudo chown -R "$(id -u):$(id -g)" "$owned"
-    return "$rc"
+    podman run --rm --arch "$(host_arch)" -v "$PWD":/src:Z -w /src "${opts[@]}" frame-eyecal-build "$@"
 }

@@ -39,7 +39,7 @@ else
     done
     # Mount $out separately (may be outside repo); build/sdk stubs satisfy dynamic link at startup.
     abs_out=$(cd "$out" && pwd)
-    in_build_image "$abs_out" -v "$PWD/build/fonts":/usr/share/fonts/noto:ro,Z -v "$abs_out":/preview:Z \
+    in_build_image -v "$PWD/build/fonts":/usr/share/fonts/noto:ro,Z -v "$abs_out":/preview:Z \
         -e EYECAL_PREVIEW=/preview -e LD_LIBRARY_PATH=/src/build/sdk \
         -- timeout 300 build/frame-eyecal >/dev/null 2>&1 || true
 fi

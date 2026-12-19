@@ -80,6 +80,10 @@ int main(int argc, char **argv) {
         CHECK(tier_parse("dist 0.5 6\n", &tc, om) == 1 && fabsf(tc.dmax - 6) < 1e-6f, "dist line read");
         CHECK(tier_parse("ipd 0.2\n", &tc, om) == -1 && tier_parse("ipd 0.064 1\n", &tc, om) == -1 && tier_parse("other 1 2 3\n", &tc, om) == 0,
               "ipd out of range or with 2 values refused; unknown lines are not tier lines");
+        CHECK(tier_parse("early 6 30\n", &tc, om) == 1 && tc.early_deg == 6 && tc.early_lid == 30, "early line read");
+        CHECK(tier_parse("early 0 40\n", &tc, om) == -1 && tier_parse("early 4 -1\n", &tc, om) == -1 && tier_parse("early 4\n", &tc, om) == -1 &&
+                  tier_parse("early 0.01 5 4 0.045 5\n", &tc, om) == -1 && tc.early_deg == 6 && tc.early_lid == 30,
+              "early with a limit below 1 deg, a negative lid factor or a wrong count: refused, values kept");
         TierCfg t2 = k_tier_def;
         float om2[2] = {0, 0};
         CHECK(tier_parse("open_min 0.3 0.5\n", &t2, om2) == 1 && tier_parse("blink 0.4 0.05 0.5 0.045 0.1\n", &t2, om2) == 1,

@@ -140,6 +140,13 @@ Runs inside the gate hook (~30–40 µs per frame for both eyes on the little co
 - **Hold (freezes output):** triggers when either eye drops below `open_min` or dips below `lv`, with reopen hysteresis
   and a short post-reopen settle. Holds for up to **0.5 s** on a real closure (`< open_min`), or **0.1 s** for a
   squint/dip.
+- **Early release (gaze moved during the blink):** once both lids pass `open_min` again, the hold ends as soon as the
+  live gaze is more than `deg` away from the held one, so foveated streaming does not stay blurred. A low lid pulls the
+  measured gaze down (about 7° on reopening, up to ~14°), half as much sideways and never up, so down moves must also
+  exceed `lid_deg * mean(usual openness - openness now)`, and sideways moves half of that. A half blink that stays above
+  `open_min` follows the same rule. A gaze released before both lids are past the reopen hysteresis is shown but not
+  kept, so a closed lid's flicker cannot stick or extend the hard cap. Not at the end of a wink longer than 0.5 s. Conf
+  line `early deg lid_deg` (default `4 40`; `180 0` switches it off).
 - **Exclusion (winks):** an eye below `open_min` (or not past reopen hysteresis) stays excluded from solving even after
   its 0.5 s hold expires, so during a wink the open eye alone drives the output after 0.5 s.
 - **Hard cap:** if both eyes stay closed/excluded, the held gaze is kept for at most **1.0 s** after the last fresh
