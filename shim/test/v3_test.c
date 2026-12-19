@@ -241,6 +241,7 @@ int main(int argc, char **argv) {
         double y0 = o0.yaw, p0 = o0.pitch;
         CHECK(r && frames_ok && fabs(o0.t - (t - 1 / 72.0)) < 1e-9 && isfinite(y0) && o0.dist >= 0.2 && o0.dist <= 4.0001,
               "1 s of open eyes: output every frame (yaw %.2f pitch %.2f, distance %.2f m)", y0, p0, o0.dist);
+        g_conf.tier.early_deg = 180;   // off: the plain hold is checked here
         // cameras are mirrored: move one eye so mean doesn't cancel
         eo_set(g_eo[1], base[0][0] + 0.05f, base[0][1], 0.8f);
         eo_set(g_eo[0], base[1][0], base[1][1], 0.3f);

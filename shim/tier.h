@@ -1,7 +1,8 @@
 // Fast tier (gate hook, per camera frame): network pupil -> distorted px + slow-tier poff -> gm_gaze ->
 // head-origin ray at vergence fixation distance -> blink hold -> seqlocked TierOut for publish.
 // Publish writes REC_FIX (fixation pt, m), REC_L/REC_L2 and REC_R/REC_R2 (dirs) from +/-ipd/2, keeping vector lengths.
-// Conf: `blink open_min drop max_s after_s short_s`, `open_min R L` (wins over blink's open_min), `dist tau dmax`, `ipd m`.
+// Conf: `blink open_min drop max_s after_s short_s`, `open_min R L` (wins over blink's open_min), `dist tau dmax`, `ipd m`,
+// `early deg lid_deg` (tier_early; 180 deg: off).
 // The run-time conf (ShimCfg: tier, re-centre, filter, geo mode) is one seqlocked slot; each thread copies it whole.
 #ifndef TIER_H
 #define TIER_H
@@ -15,8 +16,9 @@
 
 typedef struct {
     float open_min[2], drop, max_s, after_s, short_s, dist_tau, dmax, ipd;
+    float early_deg, early_lid;
 } TierCfg;
-#define TIER_DEF {{0.45f, 0.45f}, 0.05f, 0.5f, 0.045f, 0.1f, 0.2f, 4.0f, 0.0645f}
+#define TIER_DEF {{0.45f, 0.45f}, 0.05f, 0.5f, 0.045f, 0.1f, 0.2f, 4.0f, 0.0645f, 4.0f, 40.0f}
 // Longest a held gaze (blink hold or both eyes excluded) is stamped after the last fresh one; then Valve's record.
 #define TIER_CLOSED_MAX_S 1.0
 #define TIER_GAZE_MAX_DEG 60.0   // per-eye solved yaw/pitch beyond this: rejected (extrapolation, not an eye)
@@ -48,6 +50,12 @@ static int tier_parse(const char *line, TierCfg *c, float om[2]) {
         const int k = sscanf(line, "dist %f %f %f", &tau, &dmax, &x);
         if (k != 2 || !(tau >= 0 && tau <= 5 && dmax >= 0.5f && dmax <= 25)) return -1;
         c->dist_tau = tau; c->dmax = dmax;
+        return 1;
+    }
+    if (!strncmp(line, "early ", 6)) {
+        float deg = 0, lid = 0;
+        if (sscanf(line, "early %f %f %f", &deg, &lid, &x) != 2 || !(deg >= 1 && deg <= 180 && lid >= 0 && lid <= 400)) return -1;
+        c->early_deg = deg; c->early_lid = lid;
         return 1;
     }
     if (!strncmp(line, "ipd ", 4)) {
@@ -196,6 +204,7 @@ typedef struct {
     double t, lv[2], out[2], dio, dio_t;
     double fresh_t;    // last fresh gaze
     int have_lv[2], holding, have_out, have_dio, used[2];   // holding: either eye in a blink hold; used: model order
+    int early;         // the current blink hold ended early (tier_early)
     int hold_dead;     // since the last fresh gaze, a frame was neither fresh nor held and no lid closed after it
     EyeGate eg[2];
 } TierState;
@@ -271,6 +280,35 @@ static void tier_vergence(const TierCfg *c, TierState *S, const GmOut mo[2], dou
     else S->dio += tier_ema_a(t - S->dio_t, c->dist_tau) * (d - S->dio);
     S->have_dio = 1; S->dio_t = t;
 }
+// Both eyes' mean head-origin yaw/pitch (re-centre offsets applied) at distance D; 0 if no eye is ok or it is past the limit
+static int tier_fuse(const GmOut mo[2], const int ok[2], double D, double out[2]) {
+    const int n = ok[0] + ok[1];
+    double sy = 0, sp = 0;
+    for (int e = 0; e < 2; e++) if (ok[e]) { double y, p; tier_headdir(&mo[e], D, &y, &p); sy += y - g_rc.off[e][0]; sp += p - g_rc.off[e][1]; }
+    if (!n) return 0;
+    out[0] = sy / n; out[1] = sp / n;
+    return fabs(out[0]) <= TIER_GAZE_MAX_DEG && fabs(out[1]) <= TIER_GAZE_MAX_DEG;   // the re-centre offsets can take it past (publish refuses)
+}
+// Ends a blink hold early if the eyes moved during the blink; 1: out is the live gaze. A low lid pulls the measured gaze
+// down, half as much sideways and never up: that pull does not count as a move.
+static int tier_early(const TierCfg *c, TierState *S, const TierSnap *sn, const float *eo[2], const EyeGateOut g[2], double t, double out[2]) {
+    const int both_excl = g[0].excl && g[1].excl, seen = S->eg[0].hold_seen || S->eg[1].hold_seen;
+    int both = (S->holding || both_excl) && S->have_out && !S->hold_dead && t - S->fresh_t <= TIER_CLOSED_MAX_S;
+    for (int e = 0; e < 2; e++) {
+        const EyeGate *eg = &S->eg[e];
+        both &= g[e].raw_open && (seen || (!eg->closed && eg->open_since > 0));
+        if (!both_excl && eg->hold_seen && t - eg->hold_start > c->max_s) both = 0;
+    }
+    if (!both) { S->early = 0; return 0; }
+    GmOut mo[2];
+    const int ok[2] = {tier_solve_eye(sn, g_tier_cur.seq != 0, 0, eo[0], 0, &mo[0]) == SHIM_EYE_USED,
+                       tier_solve_eye(sn, g_tier_cur.seq != 0, 1, eo[1], 0, &mo[1]) == SHIM_EYE_USED};
+    if (!ok[0] || !ok[1] || !tier_fuse(mo, ok, tier_dist(), out)) return 0;
+    const double lid = 0.5 * (fmax(0, S->lv[0] - eo[0][NET_OPEN]) + fmax(0, S->lv[1] - eo[1][NET_OPEN]));
+    const double pull = c->early_lid * lid, dy = out[0] - S->out[0], dp = out[1] - S->out[1];
+    if (hypot(fmax(0, fabs(dy) - 0.5 * pull), dp < 0 ? fmin(0, dp + pull) : dp) > c->early_deg) S->early = 1;
+    return S->early;
+}
 static int tier_kind(const TierState *S, int on, int fresh, int held, int held_ok) {
     if (!S->have_out || !on) return SHIM_TIER_OFF;
     if (fresh) return SHIM_TIER_FRESH;
@@ -304,7 +342,7 @@ static void tier_frame(const float *eo[2], double t, int on) {
         S->used[e] = ok[e] = why == SHIM_EYE_USED;
         __atomic_add_fetch(&g_eye_n[e][why], 1, __ATOMIC_RELAXED);
     }
-    // S->out changes only on a fresh frame, which needs !hold: a hold keeps the last gaze as it is
+    // S->out is the gaze a hold keeps
     const int hold = S->holding = g[0].hold || g[1].hold;
     // Track baseline openness per eye only when open and outside a hold/closure so blinks and
     // closed-eye flickers don't drag lv down, while sustained squints still adapt after short_s.
@@ -318,27 +356,24 @@ static void tier_frame(const float *eo[2], double t, int on) {
     }
     rc_frame(t, &cf->rc, sn, mo, ok);
     if (ok[0] && ok[1] && !hold) tier_vergence(c, S, mo, t);
-    int n = ok[0] + ok[1], fresh = 0;
     const double D = tier_dist();
-    if (!hold && n) {
-        double sy = 0, sp = 0;
-        for (int e = 0; e < 2; e++) if (ok[e]) { double y, p; tier_headdir(&mo[e], D, &y, &p); sy += y - g_rc.off[e][0]; sp += p - g_rc.off[e][1]; }
-        const double y = sy / n, p = sp / n;
-        if (fabs(y) <= TIER_GAZE_MAX_DEG && fabs(p) <= TIER_GAZE_MAX_DEG) {   // the re-centre offsets can take it past (publish refuses)
-            S->out[0] = y; S->out[1] = p; S->have_out = 1; fresh = 1;
-        }
-    }
+    double yp[2];
+    const int early = tier_early(c, S, sn, eo, g, t, yp);
+    const int fresh = early || (!hold && tier_fuse(mo, ok, D, yp));
+    // Lid dip, or not yet past reopen_min: the live gaze goes out but is not kept, as it may be a closing lid's pull or a
+    // closed lid's flicker
+    const int dip = early && ((!S->eg[0].hold_seen && !S->eg[1].hold_seen) || S->eg[0].closed || S->eg[1].closed);
+    if (fresh && !dip) { S->out[0] = yp[0]; S->out[1] = yp[1]; S->have_out = 1; S->fresh_t = t; S->hold_dead = 0; }
     // The held value replaces Valve's closed-lid fallback for at most TIER_CLOSED_MAX_S after the last fresh gaze
     // (published until 0.25 s later). After a frame that is neither fresh nor held, only a closing lid (an eye
     // holding without raw openness) re-arms it: a lifted headset flickers openness across lv - drop and would
     // otherwise re-stamp the held value on each flicker.
     const int held = S->holding || (g[0].excl && g[1].excl);
-    if (fresh) { S->fresh_t = t; S->hold_dead = 0; }
-    else if (!held) S->hold_dead = 1;
+    if (!fresh && !held) S->hold_dead = 1;
     else if ((g[0].hold && !g[0].raw_open) || (g[1].hold && !g[1].raw_open)) S->hold_dead = 0;
     const int held_ok = held && !S->hold_dead && t - S->fresh_t <= TIER_CLOSED_MAX_S;
     if (S->have_out && on && (fresh || held_ok)) {
-        TierOut v = {t, S->out[0], S->out[1], D};
+        TierOut v = {t, dip ? yp[0] : S->out[0], dip ? yp[1] : S->out[1], D};
         seq_write(&g_tier_out.seq, &g_tier_out.v, &v, sizeof v);
     }
     __atomic_add_fetch(&g_tier_n[tier_kind(S, on, fresh, held, held_ok)], 1, __ATOMIC_RELAXED);
