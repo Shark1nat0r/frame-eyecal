@@ -1,3 +1,5 @@
+# Cross-compiles for arm64 at native speed; only the arm64 tests run under qemu. Same GCC and glibc as CI (native arm64).
 FROM docker.io/library/ubuntu:24.04
 COPY build-deps.txt /tmp/
-RUN apt-get update && xargs -a /tmp/build-deps.txt apt-get install -y --no-install-recommends && rm -rf /var/lib/apt/lists/*
+COPY tools/cross-image.sh /tmp/
+RUN /tmp/cross-image.sh /tmp/build-deps.txt

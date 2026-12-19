@@ -127,7 +127,8 @@ screenshots is removed by `uninstall.sh`.
 
 ## Build
 
-Requires `podman` (arm64 container).
+Requires rootless `podman` and `qemu-aarch64` binfmt (Ubuntu: `qemu-user-binfmt`). The container cross-compiles; only
+the arm64 tests run under qemu.
 
 - `./build.sh`: build the arm64 binaries
 - `tests/run.sh`: run native unit tests (ASan/UBSan)
