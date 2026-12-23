@@ -459,7 +459,12 @@ int recentre_main() {
     vr::VR_Shutdown();
     vr::VR_Init(&err, vr::VRApplication_Overlay);
     if (err != vr::VRInitError_None) return 1;
-    const int rc = Overlay(vr::VROverlay()).run();
+    vr::IVROverlay *ov = vr::VROverlay();
+    if (!ov) { // SteamVR older than the SDK
+        vr::VR_Shutdown();
+        return 1;
+    }
+    const int rc = Overlay(ov).run();
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
     vr::VR_Shutdown();
     return rc;

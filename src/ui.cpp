@@ -192,6 +192,10 @@ bool Ui::connect() {
         return false;
     }
     ov = vr::VROverlay();
+    if (!ov) {
+        fprintf(stderr, "this SteamVR version is too old for Frame-EyeCal (needs %s)\n", vr::IVROverlay_Version);
+        return false;
+    }
     if (ov->CreateOverlay("frame-eyecal", "Frame-EyeCal", &h) != vr::VROverlayError_None) {
         fprintf(stderr, "cannot create the overlay (already running?)\n");
         return false;
@@ -288,7 +292,7 @@ void Ui::on_overlay_event(const vr::VREvent_t &ev, double t) { // OpenVR mouse y
         hover = hit;
         dirty = true;
     }
-    if (ev.eventType == vr::VREvent_FocusLeave) {
+    if (ev.eventType == vr::VREvent_MouseLeave) {
         hover = -1;
         dirty = true;
     }
