@@ -2,10 +2,12 @@
 
 #include <openvr.h>
 
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
 #include "common.h"
+#include "custom_fit.h"
 #include "tracker_switch.h"
 
 namespace {
@@ -33,6 +35,20 @@ static double current_rate_min() {
 
 bool removed_ok(vr::EVRSettingsError e) {
     return e == vr::VRSettingsError_None || e == vr::VRSettingsError_UnsetSettingHasNoDefault;
+}
+
+int tracked_eye(int now) {
+    vr::IVRSettings *s = vr::VRSettings();
+    if (!s) return now; // SteamVR older than the SDK
+    const auto unset = [](vr::EVRSettingsError e) { return e == vr::VRSettingsError_UnsetSettingHasNoDefault; };
+    vr::EVRSettingsError e = vr::VRSettingsError_None;
+    const bool one = s->GetBool(kRateSection, "eyeTrackingDominantEyeOnly", &e);
+    if (e != vr::VRSettingsError_None) return unset(e) ? kBothEyes : now;
+    if (!one) return kBothEyes;
+    const int32_t eye = s->GetInt32(kRateSection, "dominantEye", &e); // 0 left, 1 right
+    if (e != vr::VRSettingsError_None) return unset(e) ? kBothEyes : now;
+    if (eye != 0 && eye != 1) return kBothEyes;
+    return eye == 1 ? 0 : 1;
 }
 
 bool restore_rate_min(double before) {

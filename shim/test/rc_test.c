@@ -1032,6 +1032,46 @@ static void test_gm_frame_guards(void) {
     CHECK(r3 && r4, "gm_frame rejects huge (|Ei| > 120 mm) and NaN Ei");
 }
 
+// One-eye mode: the re-centre runs on the tracked eye alone, and its offsets end with the mode
+static void test_one_eye(void) {
+    const double depth_shift[3] = {0, 0, 2.0};   // as in test_vergence: past the threshold, offset within RC_MAX_OFF
+    for (int e = 0; e < 2; e++) {
+        float eo[2][NET_N];
+        tier_env(eo, 4, 0.8f);
+        g_conf.rc.on = 1;
+        g_conf.one_eye = e + 1;
+        tier_one_cfg(&g_conf);
+        eo_set(eo[1 - e], NAN, NAN, 0);   // the other eye: no pupil, no eye position
+        put_E(depth_shift);
+        g_sn.have[1 - e] = 0;
+        wear();
+        tier_snap_write(&g_sn);
+        const float *eop[2] = {eo[0], eo[1]};
+        double tf = 900.0 + 100.0 * e;
+        run(eop, &tf, 72 * 3);
+        TierOut pre = {0}, post = {0};
+        tier_out_read(&pre);
+        CHECK(g_rc.state == SHIM_RC_WANT && fabsf(g_rc.dE - 2) < 1e-4f, "one eye (%s) moved 2 mm, the other missing: a dot is wanted", e ? "left" : "right");
+        ShimRcDot d = {2, SHIM_RC_MAGIC, g_rc.req, 1, tf};
+        g_rc_dot_map = &d;
+        run(eop, &tf, 72 * 4);
+        g_rc_dot_map = NULL;
+        tier_out_read(&post);
+        CHECK(g_rc.state == SHIM_RC_APPLIED && hypot(pre.yaw, pre.pitch) > 0.5 && hypot(post.yaw, post.pitch) < 0.05,
+              "  applied: the gaze on the dot goes from (%.2f %.2f) to (%.2f %.2f)", pre.yaw, pre.pitch, post.yaw, post.pitch);
+        CHECK(!memcmp(g_rc.off[0], g_rc.off[1], sizeof g_rc.off[0]) && !memcmp(g_rc.saved.E[0], g_rc.saved.E[1], sizeof g_rc.saved.E[0]),
+              "  saved for that eye in both slots");
+        g_sn.have[1 - e] = 1;
+        tier_snap_write(&g_sn);
+        eo_base(eo, 4, 0.8f);
+        g_conf.one_eye = e ? 0 : 2;   // to both eyes, or to the other one
+        run(eop, &tf, 1);
+        CHECK(g_rc.state == SHIM_RC_WAIT && g_rc.off[0][0] == 0 && g_rc.off[1][1] == 0, "  another mode: the offsets are gone, a new put-on test");
+    }
+    save_clear();
+    g_conf.one_eye = 0;
+}
+
 int main(int argc, char **argv) {
     static char txt[1 << 15];
     if (argc < 2) {
@@ -1056,6 +1096,7 @@ int main(int argc, char **argv) {
 
     tier_snap_init();
     test_vergence();
+    test_one_eye();
     test_open_min_lv();
     test_single_eye();
     test_early_release();

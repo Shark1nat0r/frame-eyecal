@@ -233,6 +233,32 @@ TEST(custom_fit_refuses_too_little) {
     CHECK(!fit_custom(g.cam, none).ok);
 }
 
+// One-eye tracking: that eye is fitted exactly as in a two-eye calibration, whatever the other eye did.
+TEST(custom_fit_one_eye_ignores_the_other) {
+    const Golden &g = golden_fixture();
+    const CustomFit both = fit_custom(g.cam, g.runs);
+    for (const int e : {0, 1}) {
+        auto runs = g.runs;
+        for (auto &r : runs)
+            for (auto &fr : r.frames) {
+                fr.open = fr.eye == e ? 0.50 : 0.95;
+                if (fr.eye != e) fr.f = EyeFeat{}; // never seen
+            }
+        CHECK(!fit_custom(g.cam, runs).ok);
+        const CustomFit f = fit_custom(g.cam, runs, e);
+        CHECK(f.ok && f.rms[e] == both.rms[e] && f.dots[e] == both.dots[e]);
+        CHECK_NEAR(f.open_min[0], 0.30, 1e-6); // the tracked eye's, for both
+        CHECK_NEAR(f.open_min[1], 0.30, 1e-6);
+        const std::string own = e == 0 ? "R_" : "L_", other = e == 0 ? "L_" : "R_";
+        for (const char *k : {"B", "mu", "C"}) {
+            CHECK(conf_vals(f.conf, own + k) == conf_vals(both.conf, own + k));
+            for (const double v : conf_vals(f.conf, other + k)) CHECK(v == 0);
+        }
+        CHECK(conf_vals(f.conf, own + "Ecal") == conf_vals(both.conf, own + "Ecal"));
+        CHECK(f.conf.find(other + "Ecal") == std::string::npos);
+    }
+}
+
 TEST(custom_fit_cam_cal_parse) {
     CamCal c{};
     std::string why;

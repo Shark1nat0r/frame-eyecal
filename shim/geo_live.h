@@ -69,7 +69,7 @@ static int geo_model_ok(const GmConf *G) {
           (G->sh_mm > 0 || G->sh_both > 0) && (G->sh_n == 0 || (G->sh_n >= 3 && G->sh_n <= 50 && G->sh_n == (int)G->sh_n))))
         return 0;
     if (G->burst_mm != 0 &&
-        !(G->burst_mm >= 0.3 && G->burst_mm <= 10 && G->sh_s > 0 && G->burst_s >= 0.5 && G->burst_s <= 10 && G->burst_hz >= 1 && G->burst_hz <= 30))
+        !(G->burst_mm >= 0.3 && G->burst_mm <= 10 && G->burst_s >= 0.5 && G->burst_s <= 10 && G->burst_hz >= 1 && G->burst_hz <= 30))
         return 0;
     for (int e = 0; e < 2; e++) {
         const GmEye *E = &G->e[e];
@@ -353,6 +353,11 @@ static void geo_log_pair(const GeoRun *R, const double tc[2], const TierNet *net
                 net[e] ? 1e3 * (net[e]->ft - tc[e]) : NAN, poff[e][0], poff[e][1], R->snap.have[e]);
     fprintf(R->log, "\t%.3f\t%.3f\t%d\t%d\t%d\n", ms_read, ms_model, R->st[0].restarts, R->st[1].restarts, mono_now() < R->burst_until);
 }
+// A calibration made with one eye leaves the other eye's map at zero: that eye would always look straight ahead
+static int geo_fitted(const GmEye *g) {
+    for (size_t i = 0; i < sizeof g->C / sizeof g->C[0]; i++) if (g->C[i] != 0) return 1;
+    return 0;
+}
 // tc: camera RAW times (s); net: model order [R, L] (NULL if unmatched)
 static void geo_pair(GeoRun *R, const double tc[2], const TierNet *net[2]) {
     const TierCfg *tcf = &conf_read(&g_conf_geo)->tier;
@@ -396,7 +401,7 @@ static void geo_pair(GeoRun *R, const double tc[2], const TierNet *net[2]) {
             R->have[e] |= GEO_HAVE_POFF;
         }
         if (mo[e].have_E) R->have[e] |= GEO_HAVE_E;
-        s->have[e] = R->have[e] == (GEO_HAVE_E | GEO_HAVE_POFF) && isfinite(s->diam[e]);
+        s->have[e] = R->have[e] == (GEO_HAVE_E | GEO_HAVE_POFF) && isfinite(s->diam[e]) && geo_fitted(&R->G.e[e]);
     }
     tier_snap_write(&R->snap);
     double c2 = thread_cpu();

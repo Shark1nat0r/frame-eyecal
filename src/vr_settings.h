@@ -12,6 +12,9 @@ std::string scene_settings_section();
 void clear_legacy_refresh_rate();
 // Success for a removal: removing a key that is already gone reports UnsetSettingHasNoDefault.
 bool removed_ok(vr::EVRSettingsError e);
+// SteamVR's "Track Dominant Eye Only" (Accessibility): the eye it tracks (0 right, 1 left), or kBothEyes when it is
+// off. now: returned when SteamVR does not answer (it may be closing), so that this changes nothing.
+int tracked_eye(int now);
 // Rate helpers require active OpenVR connection; sentinels: kRateUnset, kRateUntouched.
 // Puts back the value saved before forcing (kRateUnset removes the key, kRateUntouched does nothing). False on a
 // SteamVR error.

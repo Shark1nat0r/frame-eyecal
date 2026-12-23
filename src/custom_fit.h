@@ -14,6 +14,13 @@
 // Bump when fit output changes; stored calibrations re-fit from saved frames.
 inline constexpr int kFitVersion = 5;
 
+// Which eyes to track: both, or one (model order: 0 right, 1 left) with SteamVR's "Track Dominant Eye Only".
+inline constexpr int kBothEyes = -1;
+inline const char *eye_name(int e) { return e == 0 ? "right" : "left"; }
+inline char eye_key(int e) { return e == 0 ? 'R' : 'L'; }
+// File name and id suffix: "" for both eyes, "-right", "-left".
+inline std::string eye_suffix(int eye) { return eye == kBothEyes ? "" : std::string("-") + eye_name(eye); }
+
 // Upright pixel coords (matches geo_model.h GmFeat); NaN = not seen.
 struct EyeFeat {
     int ok = 0, glints = 0;
@@ -57,4 +64,5 @@ struct CustomFit {
     double open_min[2] = {0, 0}; // calibrated per-eye blink floor [R, L] (0 = unset, shim default 0.45)
 };
 
-CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs);
+// eye: fit only this one (the other's debias and map are zero, and it has no Ecal).
+CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs, int eye = kBothEyes);

@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include "common.h"
+#include "custom_fit.h"
 #include "json_util.h"
 #include "tracker_log.h"
 
@@ -118,6 +119,8 @@ bool read_test(const Json &t, TestResult &x, bool &custom, bool &inserts) {
     return true;
 }
 } // namespace
+
+std::string results_path(int eye) { return data_dir() + "/tests" + eye_suffix(eye) + ".json"; }
 
 void load_results(const std::string &path, Results &res, bool &inserts) {
     const Json j = json_util::read_json<Json>(path);

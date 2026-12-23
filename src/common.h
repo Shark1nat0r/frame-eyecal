@@ -9,6 +9,7 @@
 
 // Scene OpenXR app name; must differ from panel's app key or SteamVR binds gaze to the panel.
 inline constexpr char kSceneApp[] = "frame-eyecal-scene";
+inline constexpr char kPanelOverlay[] = "frame-eyecal"; // the panel's SteamVR overlay key
 // IPC message matched by panel when runtime eye tracking is off.
 inline constexpr char kNoEyes[] = "eye tracking is off (SteamVR settings)";
 

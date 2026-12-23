@@ -4,7 +4,8 @@
 //   record: +5 f64 time, +13/+25 L/R gaze (3xf32, -z fwd), +73/+85 2nd L/R pair, +61 fused fixation pt (m, reaches OpenXR)
 //   eye gate (0xf0958): float kl(mean, var, ref_mean, ref_var); call sites L=0x10f4c8, R=0x10f4e4.
 //     At 0x10f4e4, `var` = frame_struct + 0x44: +0 f64 RAW camera time, +0x0c/+0x38 L/R 11-float network outputs.
-// Config ($FRAME_EYECAL_CONF, polled 1 Hz): id, geo, geoconf, geolog, blink, open_min, dist, ipd, euro, recentre, rcsave.
+// Config ($FRAME_EYECAL_CONF, polled 1 Hz): id, geo, geoconf, geolog, blink, open_min, dist, ipd, euro, recentre, rcsave,
+// one_eye.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -346,10 +347,15 @@ static void cfg_parse(FILE *f, ConfFile *c) {
             if (n < 0) fprintf(stderr, "frame-eyecal shim: euro line refused (out of range): %s", line);
             continue;
         }
+        if ((n = tier_one_parse(line, &c->run.one_eye))) {
+            if (n < 0) fprintf(stderr, "frame-eyecal shim: one_eye line refused, both eyes: %s", line);
+            continue;
+        }
         if (conf_str(line, "rcsave ", c->rcsave, sizeof c->rcsave)) continue;
         conf_str(line, "id ", c->id, sizeof c->id);
     }
     tier_parse_end(&c->run.tier, om);
+    tier_one_cfg(&c->run);
 }
 
 // Conf thread state
@@ -406,8 +412,10 @@ static void load_cfg_locked(void) {
     const int mode = conf_apply(&c);
     g_cfile.state = 1;
     static const char *const k_mode[] = {"off", "measure only", "on"};
+    static const char *const k_eyes[] = {"", ", right eye only", ", left eye only"};   // by one_eye
     const char *filter = !c.run.eu.on ? "off" : mode == 2 ? "on" : "off (needs geo 2)";   // tier_publish filters our records only
-    fprintf(stderr, "frame-eyecal shim: config loaded (id '%s'): tracker %s, filter %s\n", c.id, k_mode[mode], filter);
+    fprintf(stderr, "frame-eyecal shim: config loaded (id '%s'): tracker %s, filter %s%s\n", c.id, k_mode[mode], filter,
+            k_eyes[c.run.one_eye]);
 }
 
 // rescan 0: first search (every 256th unlock of a thread, at most every 0.5 s); 1: check for a remap after a long

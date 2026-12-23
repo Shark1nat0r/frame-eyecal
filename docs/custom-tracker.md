@@ -153,6 +153,19 @@ Runs inside the gate hook (~30–40 µs per frame for both eyes on the little co
   gaze (then stops updating; `0.25 s` later publish falls back to Valve's record). A non-fresh, non-held frame disarms
   further holds until a real closure, preventing lifted-headset flicker from re-stamping stale gaze.
 
+## One-eye mode (`tier_one_*` in `tier.h`)
+
+Follows SteamVR's **Track Dominant Eye Only** (`steamvr.eyeTrackingDominantEyeOnly`, `steamvr.dominantEye`). The panel
+checks the setting every second, the `--recentre` overlay every 2 s while the panel is closed, and both write
+`one_eye R` or `one_eye L` to `active.conf`. Without that line none of this runs.
+
+- **The tracked eye stands in for both:** its network output and snapshot fill both eye slots, so blink holds, fusion and
+  re-centring run unchanged and the other eye never affects the gaze.
+- **Fixed distance:** `2 m`, since one eye gives no vergence. Near targets keep a small parallax error.
+- **No slip detection:** it compares the two eyes. A new wear still gets its 2 s burst.
+- **Calibration:** fits only the tracked eye and is saved per eye. Until an eye has its own calibration, its part of the
+  two-eye one is used. Re-centre offsets are saved per eye too, and switching the mode starts a new put-on check.
+
 ## Calibration (app)
 
 - **21 head-locked dots at 2 m (~35 s, no clicks):**
@@ -169,7 +182,7 @@ Runs inside the gate hook (~30–40 µs per frame for both eyes on the little co
   3. **Gaze map `C`:** ridge-regularized least squares to each dot's direction from `ch`.
   4. **`Ecal`:** replays the capture through live `gm_frame` to get median head-frame eye positions for re-centring.
   5. **`open_min`:** per-eye blink floor from dot-window openness.
-- Saved per lens setting (`custom/bare.json`, `custom/inserts.json`) with raw features and camera calibration. Bumping
+- Saved per lens setting (`custom/bare.json`, `custom/inserts.json`; one-eye calibrations add `-right` or `-left`) with raw features and camera calibration. Bumping
   `kFitVersion` auto-refits stored calibrations on launch without recalibrating (failed refits rename to `.old`).
 
 ## Put-on re-centre (`recentre.h`, `recentre.cpp`)
@@ -195,10 +208,10 @@ Large fit or depth shifts (`> 2 mm`) leave a per-wear axis offset that one stead
 
 | Path | Writer → reader | Content |
 |---|---|---|
-| `~/.local/share/frame-eyecal/custom/bare.json`, `inserts.json` | app → app | Stored calibrations, raw capture features, camera cal (for auto-refits) |
-| `…/custom/active.conf` | app → shim (polled 1 Hz) | `id`, `geo`, `geoconf`, `euro`, `ipd`, `open_min`, `recentre`, `rcsave` |
+| `~/.local/share/frame-eyecal/custom/bare.json`, `inserts.json` (one eye: `-right`, `-left`) | app → app | Stored calibrations, raw capture features, camera cal (for auto-refits) |
+| `…/custom/active.conf` | app → shim (polled 1 Hz) | `id`, `geo`, `geoconf`, `euro`, `ipd`, `open_min`, `recentre`, `rcsave`, `one_eye` |
 | `…/custom/active-model.conf` | app → shim | Camera model, LEDs, constants, per-eye `B`/`mu` (debias), `C` (map), `Ecal` |
-| `…/custom/recentre` | shim → shim (`0644`) | Last re-centre's head-frame `E` and offsets, keyed by calibration id |
+| `…/custom/recentre` (one eye: `-right`, `-left`) | shim → shim (`0644`) | Last re-centre's head-frame `E` and offsets, keyed by calibration id |
 | `$XDG_RUNTIME_DIR/frame-eyecal-tracker/` | script → script | Saved `environ`, `cmdline`, `vrserver` PID for swap/restore |
 | `/dev/shm/frame-eyecal-shim` | shim → app, overlay | Status, heartbeat, per-frame outcome counters, re-centre state (seqlock) |
 | `/dev/shm/frame-eyecal-cal.req`, `-cal.bin` | app ↔ shim | Capture request token and 14.4 Hz feature ring |

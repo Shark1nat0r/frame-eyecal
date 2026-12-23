@@ -109,7 +109,8 @@ class Ui {
     void load_custom();
     bool tracker_act(const std::string &id);
     void choose_tracker(Tracker t);
-    void drop_uncalibrated_custom();
+    // keep_other: Custom stays chosen while calibrated_any(), so turning one-eye tracking on or off does not end it.
+    void drop_uncalibrated_custom(bool keep_other = true);
     void finish_tracker_switch();
     // Brings the tracker, active.conf, tracker.json and the camera rate in line with choice and ccal_trial.
     void sync_tracker();
@@ -128,7 +129,16 @@ class Ui {
     [[nodiscard]] bool custom_running() const { return live.running == Running::CUSTOM; }
     [[nodiscard]] bool custom_available() const { return custom_why.empty() && live.running != Running::OTHER; }
     [[nodiscard]] int tracker_now() const { return custom_running() ? kCustomTracker : kStockTracker; }
-    [[nodiscard]] const StoredCal &ccal_now() const { return ccal[inserts]; }
+    [[nodiscard]] const StoredCal &ccal_now() const {
+        if (eye != kBothEyes && ccal_one[inserts][eye].created) return ccal_one[inserts][eye];
+        return ccal[inserts]; // in one-eye mode its fit of that eye serves until the eye has its own
+    }
+    // Also counts a calibration only the other setting of SteamVR's one-eye tracking can use.
+    [[nodiscard]] bool calibrated_any() const {
+        return ccal[inserts].created || ccal_one[inserts][0].created || ccal_one[inserts][1].created;
+    }
+    // One tracked eye can't tell the distance: the custom tracker fixes it at 2 m.
+    [[nodiscard]] bool near_far_ok() const { return rec_ok && (eye == kBothEyes || !custom_running()); }
     [[nodiscard]] TrackerState tracker_now_state() const;
     // Why a test on the running tracker now would not be saved (NONE: it would be, in slot inserts).
     [[nodiscard]] NotCounted count_reason() const;
@@ -157,6 +167,7 @@ class Ui {
     void draw_cal_done(Canvas &c);
     void draw_test_done(Canvas &c);
     void draw_compare(Canvas &c, bool share);
+    [[nodiscard]] std::string compare_title(bool share) const;
     void compare_versions(Canvas &c) const;
     void compare_buttons(Canvas &c, bool any);
     void draw_help(Canvas &c);
@@ -198,7 +209,11 @@ class Ui {
 
     TestResult last;
     Results res; // [tracker][inserts]
-    int last_tracker = kStockTracker;
+    Results res_one[2]; // the same per eye, tested in one-eye mode; each in its own file
+    [[nodiscard]] const Results &results() const { return eye == kBothEyes ? res : res_one[eye]; }
+    [[nodiscard]] Results &results() { return eye == kBothEyes ? res : res_one[eye]; }
+    static const char *one_eye_text(int eye) { return eye == 0 ? "Right eye only" : "Left eye only"; }
+    int last_tracker = kStockTracker, last_eye = kBothEyes;
     NotCounted last_reason = NotCounted::NONE; // latched with last
     bool inserts = false, cal_stale = false; // cal_stale: lenses toggled since stock cal
     std::string res_path;
@@ -229,14 +244,17 @@ class Ui {
     double live_poll = -10;
     std::string custom_why; // "" if supported
     StoredCal ccal[2]; // [inserts]
+    StoredCal ccal_one[2][2]; // [inserts][eye], made in one-eye mode
+    int eye = kBothEyes; // tracked_eye(), polled except during a test or calibration
     std::shared_ptr<Job> sw_job;
     Tracker sw_to = Tracker::STOCK; // target of sw_job, or of the last one
     TrackerChoice applied; // as last saved to tracker.json
     struct ConfKey {
         bool inserts, recentre;
         long long created;
+        int eye;
         bool operator==(const ConfKey &o) const {
-            return inserts == o.inserts && recentre == o.recentre && created == o.created;
+            return inserts == o.inserts && recentre == o.recentre && created == o.created && eye == o.eye;
         }
         bool operator!=(const ConfKey &o) const { return !(*this == o); }
     };

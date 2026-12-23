@@ -102,6 +102,11 @@ Technical details (hooks, 3D model, calibration, limits, dropped ideas): [docs/c
 
   ![SteamVR prompt asking whether to recenter eye tracking](docs/screenshots/recenter_prompt.png)
 
+- **One-eye tracking:** If SteamVR's **Track Dominant Eye Only** is on, both trackers follow only that eye.
+  Calibrate and test once in this mode: calibrations and results are kept separately for each eye. Until then,
+  Custom uses that eye from your two-eye calibration. One eye can't tell how far away you look, so gaze is a bit
+  less exact up close. For the same wearer, Custom reached ~0.4 to 0.8° with one eye (vs. ~2.3 to 3.4° for
+  Standard, both with inserts).
 - **Version lock:** Locked to the exact SteamVR eye tracking binary it was built for (shipped in SteamVR
   2.19.5). SteamOS/SteamVR updates that don't touch that binary keep working. If an update replaces it, the
   custom tracker pauses automatically and falls back to Standard until Frame-EyeCal is updated.
@@ -117,7 +122,7 @@ screenshots is removed by `uninstall.sh`.
 - `~/.local/lib/frame-eyecal/`: app binary, custom tracker shim, scripts, and licenses
 - `~/.local/share/applications/frame-eyecal.desktop` and `~/.local/share/icons/hicolor/scalable/apps/frame-eyecal.svg`: dashboard launcher entry and icon
 - `~/.config/systemd/user/frame-eyecal-tracker.service`: user service that keeps the custom tracker running when enabled
-- `~/.local/share/frame-eyecal/`: test results (`tests.json`), tracker settings (`tracker.json`), the fps setting to restore for **Always 90 fps** (`rate.json`), custom calibrations and recenter state (`custom/`), and updater logs (`update.log`, `update.status`)
+- `~/.local/share/frame-eyecal/`: test results (`tests*.json`), tracker settings (`tracker.json`), the fps setting to restore for **Always 90 fps** (`rate.json`), custom calibrations and recenter state (`custom/`), and updater logs (`update.log`, `update.status`)
 - `~/Pictures/frame-eyecal-*.png`: exported comparison images (only when saved manually)
 - `$XDG_RUNTIME_DIR/frame-eyecal-tracker/` and `/dev/shm/frame-eyecal-*`: temporary runtime state and IPC for the custom tracker
 

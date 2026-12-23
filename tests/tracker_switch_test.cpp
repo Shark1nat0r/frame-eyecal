@@ -299,6 +299,62 @@ TEST(write_active_conf_writes_model_and_options) {
     CHECK(conf.find("id none") != std::string::npos && conf.find("geo ") == std::string::npos);
 }
 
+TEST(one_eye_conf_and_back) {
+    const TempHome home({"/.local/share"});
+    const StoredCal &d = golden_cal().cal;
+    CHECK(write_active_conf(d, true, true));
+    const std::string two = read_text(active_conf_path()), model = read_text(active_model_path());
+    CHECK(two.find("one_eye") == std::string::npos && conf_eye(two) == kBothEyes);
+    CHECK(cal_path(true) != cal_path(true, 0) && cal_path(true, 0) != cal_path(true, 1));
+    for (const int e : {0, 1}) {
+        CHECK(write_active_conf(d, true, true, e));
+        const std::string one = read_text(active_conf_path()), m = read_text(active_model_path());
+        CHECK(conf_eye(one) == e && one.find("\nrecentre ") != std::string::npos);
+        CHECK(one.find("\nrcsave " + recentre_path(e) + "\n") != std::string::npos &&
+              recentre_path(e) != recentre_path());
+        CHECK(one.find("id " + cal_id(d, true, e) + "\n") != std::string::npos &&
+              cal_id(d, true, e) != cal_id(d, true));
+        CHECK(m.find("sh_") == std::string::npos && m.find("burst_mm ") != std::string::npos);
+        CHECK(m.find("_Ecal") != std::string::npos && m.find("max_misfit") != std::string::npos);
+        CHECK(m.find("R_C ") != std::string::npos && m.find("L_C ") != std::string::npos);
+    }
+    CHECK(write_active_conf(d, true, true));
+    CHECK(read_text(active_conf_path()) == two && read_text(active_model_path()) == model);
+}
+
+// The re-centre overlay switches active.conf when SteamVR's setting changes, and leaves it alone otherwise.
+TEST(follow_eye_switches_only_on_a_change) {
+    const TempHome home({"/.local/share"});
+    StoredCal d = golden_cal().cal;
+    CHECK(save_cal(cal_path(true), d));
+    CHECK(write_active_conf(d, true, true));
+    const std::string two = read_text(active_conf_path());
+    const std::string edited = two + "# kept\n";
+    CHECK(write_atomic(active_conf_path(), edited));
+    follow_eye(kBothEyes, true, true);
+    CHECK(read_text(active_conf_path()) == edited); // both eyes before and after: not touched
+    follow_eye(0, true, true);
+    CHECK(conf_eye(read_text(active_conf_path())) == 0); // the two-eye calibration's right eye
+    d.eye = 1;
+    d.created += 5;
+    CHECK(save_cal(cal_path(true, 1), d));
+    StoredCal got;
+    CHECK(load_cal(cal_path(true, 1), got) && got.eye == 1);
+    CHECK(load_cal(cal_path(true), got) && got.eye == kBothEyes);
+    follow_eye(1, true, true);
+    CHECK(read_text(active_conf_path()).find("id " + cal_id(d, true, 1) + "\n") != std::string::npos); // its own
+    follow_eye(kBothEyes, true, true);
+    CHECK(read_text(active_conf_path()) == two);
+    CHECK(write_active_conf(StoredCal{}, true, true));
+    follow_eye(0, true, true); // nothing in use, but a calibration is stored
+    CHECK(conf_eye(read_text(active_conf_path())) == 0 && !conf_follows(kBothEyes));
+    CHECK(std::remove(cal_path(true).c_str()) == 0);
+    follow_eye(kBothEyes, true, true); // only a one-eye calibration: Valve's output with two eyes, ours again with one
+    CHECK(read_text(active_conf_path()).find("\nid none") != std::string::npos && conf_follows(kBothEyes));
+    follow_eye(1, true, true);
+    CHECK(read_text(active_conf_path()).find("id " + cal_id(d, true, 1) + "\n") != std::string::npos);
+}
+
 // After a kFitVersion change: refitted and saved, or kept as .old (raw frames included) if it no longer fits.
 TEST(load_and_refit_saves_or_keeps_the_old_file) {
     const TempHome home({"/.local/share"});
@@ -319,6 +375,30 @@ TEST(load_and_refit_saves_or_keeps_the_old_file) {
     StoredCal kept;
     CHECK(load_cal(path + ".old", kept) && kept.created == d.created &&
           kept.runs[0].frames.size() == d.runs[0].frames.size());
+}
+
+TEST(one_eye_calibration_is_refitted_and_checked) {
+    const TempHome home({"/.local/share"});
+    for (const int e : {0, 1}) {
+        StoredCal c = golden_cal().cal, got;
+        for (auto &r : c.runs)
+            for (auto &f : r.frames)
+                if (f.eye != e) f.f = EyeFeat{};
+        c.eye = e;
+        c.fit_version = kFitVersion - 1;
+        const std::string path = cal_path(false, e);
+        CHECK(save_cal(path, c));
+        CHECK(load_and_refit(path, got) == Refit::DONE && got.eye == e && got.created == c.created);
+        const std::string text = read_text(path), key = fmt("\"eye\":%d", e);
+        const size_t at = text.find(key);
+        CHECK(at != std::string::npos);
+        if (at == std::string::npos) continue;
+        for (const char *bad : {"2", "-1", "\"right\"", "null"}) {
+            std::string t = text;
+            CHECK(write_atomic(path, t.replace(at, key.size(), std::string("\"eye\":") + bad)));
+            CHECK(!load_cal(path, got));
+        }
+    }
 }
 
 TEST(capture_is_matched_to_its_request_by_token) {
