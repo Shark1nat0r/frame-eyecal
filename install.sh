@@ -58,7 +58,7 @@ main() {
     systemctl --user stop frame-eyecal 2>/dev/null || true
     mkdir -p "${lib%/*}" "$apps"
     rm -rf "$lib.new"
-    cp -r "$tmp/frame-eyecal" "$lib.new"
+    cp -R "$tmp/frame-eyecal" "$lib.new"
     rm -rf "$lib"
     mv "$lib.new" "$lib"
     mkdir -p "$icons/scalable/apps"
