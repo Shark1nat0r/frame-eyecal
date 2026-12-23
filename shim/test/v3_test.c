@@ -210,6 +210,15 @@ int main(int argc, char **argv) {
             back = a.have[0] && a.have[1] ? i : 0;
         }
         CHECK(back == 4, "  both eyes back on the 5th good frame after the gap (pair %d after it)", back);
+        for (int e = 0; e < 2; e++) {
+            static GeoRun W;   // the same state with a calibration made with the other eye only
+            W = *Ru;
+            gm_pair(W.st);
+            memset(W.G.e[e].C, 0, sizeof W.G.e[e].C);
+            geo_pair(&W, (double[2]){t0[0] + 0.7, t0[1] + 0.7}, nets);
+            tier_snap_read(&a);
+            CHECK(!a.have[e] && a.have[1 - e], "  an eye without a calibration (%s) is never used", e ? "left" : "right");
+        }
         Ru->last_susp -= 2.0;                                          // 2 s suspended: RAW camera time stood still
         NEXT(Ru->period, eyes);
         CHECK(g_geo_wear == w0 + 2 && Ru->standby == s0 + 2, "system suspended 2 s, cameras back at once in RAW time: one put-on");
@@ -428,6 +437,16 @@ int main(int argc, char **argv) {
             inject_slip(&S.st[0], tl);
             geo_pair(&S, tcs, none);
             CHECK(S.bursts == 0 && S.burst_until == 0, "without burst keys: no burst");
+            // A one-eye model has the burst without the shift detector
+            S = *R; S.log = NULL; S.G = *Q; S.G.sh_s = S.G.sh_mm = S.G.sh_both = 0; S.burst_until = 0; S.bursts = 0;
+            gm_pair(S.st);
+            CHECK(geo_model_ok(&S.G), "burst keys without a shift detector accepted");
+            inject_slip(&S.st[0], tl);
+            geo_pair(&S, tcs, none);
+            CHECK(S.bursts == 0 && S.burst_until == 0, "  no burst for a jump");
+            S.resume = 1;
+            geo_pair(&S, tcs, none);
+            CHECK(S.burst_until > mono_now() + 1.5, "  a burst for a put-on");
             // A shift above sh_mm restarts the window (sh_j zeroed): the burst must still start
             S = *R; S.log = NULL; S.G = *Q; S.G.sh_mm = 1; S.G.sh_k = 0; S.burst_until = 0; S.bursts = 0;
             const int rs0 = S.st[0].restarts;

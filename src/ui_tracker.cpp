@@ -40,7 +40,12 @@ void Ui::load_custom() {
     // Before the reset below, so a Custom choice paused by a tracker from elsewhere is kept like an unsupported one.
     live = read_live_tracker();
     custom_why = custom_why_now(live.elsewhere);
+    eye = tracked_eye(kBothEyes);
     std::string lost;
+    const auto add_lost = [&lost](long long created, bool ins, const std::string &of) {
+        lost += (lost.empty() ? "" : " and ") + std::string("the one from ") + date_str(created) + of +
+                (ins ? " with lens inserts" : " without lens inserts");
+    };
     for (int i = 0; i < 2; i++) {
         const char *name = i ? "inserts" : "bare";
         long long created = 0;
@@ -50,15 +55,23 @@ void Ui::load_custom() {
         case Refit::FAILED:
             printf("custom calibration (%s) could not be fitted again for this version: kept as %s.old\n", name,
                    cal_path(i == 1).c_str());
-            lost += (lost.empty() ? "" : " and ") + std::string("the one from ") + date_str(created) +
-                    (i ? " with lens inserts" : " without lens inserts");
+            add_lost(created, i == 1, "");
             break;
         }
         ccal[i].runs = {}; // raw frames matter only to a refit, which load_and_refit just did
     }
+    for (int i = 0; i < 2; i++)
+        for (int e = 0; e < 2; e++) {
+            const std::string path = cal_path(i == 1, e);
+            long long created = 0;
+            if (load_and_refit(path, ccal_one[i][e], &created) == Refit::FAILED) {
+                printf("custom calibration could not be fitted again for this version: kept as %s.old\n", path.c_str());
+                if (e == eye) add_lost(created, i == 1, std::string(" for your ") + eye_name(e) + " eye");
+            }
+            ccal_one[i][e].runs = {};
+        }
     applied = choice;
-    if (choice.tracker == Tracker::CUSTOM && custom_available() && ccal_now().created == 0)
-        choice.tracker = Tracker::STOCK;
+    if (choice.tracker == Tracker::CUSTOM && custom_available() && !calibrated_any()) choice.tracker = Tracker::STOCK;
     if (!lost.empty()) cal_lost_message(lost);
     sw_to = choice.tracker;
     // Recover from crash during trial custom-cal switch (service may remain enabled even if tracker stopped):
@@ -70,8 +83,8 @@ void Ui::sync_tracker() {
     const Tracker want = choice.tracker == Tracker::CUSTOM || ccal_trial ? Tracker::CUSTOM : Tracker::STOCK;
     if (want == Tracker::CUSTOM) {
         // Shim reloads active.conf within ~1 s.
-        const ConfKey k{inserts, choice.recentre, ccal_now().created};
-        if (conf_written != k) write_active_conf(ccal_now(), inserts, choice.recentre);
+        const ConfKey k{inserts, choice.recentre, ccal_now().created, eye};
+        if (conf_written != k) write_active_conf(ccal_now(), inserts, choice.recentre, eye);
         conf_written = k;
     } else {
         conf_written.reset();
@@ -137,7 +150,7 @@ NotCounted Ui::count_reason() const {
     const StoredCal &c = ccal_now();
     if (c.created == 0) return NotCounted::CUSTOM_UNCAL;
     if (!live.st.cal_on && live.st.why[0]) return NotCounted::CUSTOM_FAILED;
-    if (cal_id(c, inserts) != live.st.conf_id || !live.st.cal_on) return NotCounted::CUSTOM_CAL_LOADING;
+    if (cal_id(c, inserts, eye) != live.st.conf_id || !live.st.cal_on) return NotCounted::CUSTOM_CAL_LOADING;
     return NotCounted::NONE;
 }
 
@@ -152,6 +165,11 @@ void Ui::poll_tracker_switch(double t) {
     if (screen == Screen::CCAL_INTRO && ccal_wait > 0) poll_ccal_start(t);
     if (t - live_poll < 1) return;
     live_poll = t;
+    if (screen != Screen::TESTING && screen != Screen::CCALIBRATING) { // these belong to the eye they started with
+        const int e = tracked_eye(eye);
+        if (e != eye) dirty = true;
+        eye = e;
+    }
     const LiveTracker l = read_live_tracker();
     if (live_changed(l, live)) dirty = true;
     if (l.elsewhere != live.elsewhere) custom_why = custom_why_now(l.elsewhere);
@@ -191,8 +209,9 @@ void Ui::choose_tracker(Tracker t) {
     dirty = true;
 }
 
-void Ui::drop_uncalibrated_custom() {
-    if (!ccal_trial && (choice.tracker != Tracker::CUSTOM || ccal_now().created != 0)) return;
+void Ui::drop_uncalibrated_custom(bool keep_other) {
+    const bool keep = ccal_now().created != 0 || (keep_other && calibrated_any());
+    if (!ccal_trial && (choice.tracker != Tracker::CUSTOM || keep)) return;
     ccal_trial = false;
     choice.tracker = Tracker::STOCK;
     sw_err.clear();
@@ -240,7 +259,7 @@ bool Ui::tracker_act(const std::string &id) {
     } else if (id == "ccal_intro") {
         open_ccal_intro();
     } else if (id == "ccal_back") {
-        drop_uncalibrated_custom(); // "Use standard" / "Cancel"
+        drop_uncalibrated_custom(false); // "Use standard" / "Cancel"
         go(ccal_back);
     } else if (id == "ccal_start") {
         start_custom_cal();
@@ -308,20 +327,20 @@ void Ui::finish_custom_cal() {
     } else {
         runs[0].frames = std::move(frames);
         runs[0].dots = cdots;
-        cfit = fit_custom(cam, runs);
+        cfit = fit_custom(cam, runs, eye);
     }
     printf("custom calibration: %zu frames, %zu dots, %s\n", nframes, cdots.size(),
            cfit.ok ? "fitted" : cfit.why.c_str());
     if (cfit.ok) {
-        StoredCal c = make_cal(cfit, cam, std::move(runs), saved_version(), headset_ipd());
-        if (!save_cal(cal_path(inserts), c) || !write_active_conf(c, inserts, choice.recentre)) {
+        StoredCal c = make_cal(cfit, cam, std::move(runs), saved_version(), headset_ipd(), eye);
+        if (!save_cal(cal_path(inserts, eye), c) || !write_active_conf(c, inserts, choice.recentre, eye)) {
             cfit.ok = false;
             cfit.why = "The calibration could not be saved (" + custom_dir() + ").";
         } else {
             choice.tracker = Tracker::CUSTOM;
             ccal_trial = false;
             c.runs = {}; // saved; only a refit at the next launch reads them
-            ccal[inserts] = std::move(c);
+            (eye == kBothEyes ? ccal[inserts] : ccal_one[inserts][eye]) = std::move(c);
         }
     }
     go(Screen::CCAL_DONE);

@@ -17,6 +17,7 @@
 #include "canvas.h"
 #include "custom_cal.h"
 #include "common.h"
+#include "custom_fit.h"
 #include "geometry.h"
 #include "playground.h"
 #include "proc.h"
@@ -38,11 +39,15 @@ int Ui::run() {
     if (!connect()) return 1;
     const std::string dir = data_dir();
     mkdir_p(dir);
-    res_path = dir + "/tests.json";
+    res_path = results_path();
     if (access(res_path.c_str(), F_OK) != 0 && access(choice_path().c_str(), F_OK) != 0)
         clear_legacy_refresh_rate(); // migrate from v1.0.x preferredRefreshRate=90
     if (access(res_path.c_str(), F_OK) != 0) load_old_inserts(dir + "/results.txt", inserts); // migrate from v1.0.1
     load_results(res_path, res, inserts);
+    for (int e = 0; e < 2; e++) {
+        bool ignored = false; // the lens setting is kept in res_path
+        load_results(results_path(e), res_one[e], ignored);
+    }
     load_custom();
     sync_rate_file(choice); // re-apply in case SteamVR reset settings
     printf("frame-eyecal: overlay %.2f m wide at %.2f m, tracker log %s\n", width_m, dist, log.path.c_str());
@@ -196,7 +201,7 @@ bool Ui::connect() {
         fprintf(stderr, "this SteamVR version is too old for Frame-EyeCal (needs %s)\n", vr::IVROverlay_Version);
         return false;
     }
-    if (ov->CreateOverlay("frame-eyecal", "Frame-EyeCal", &h) != vr::VROverlayError_None) {
+    if (ov->CreateOverlay(kPanelOverlay, "Frame-EyeCal", &h) != vr::VROverlayError_None) {
         fprintf(stderr, "cannot create the overlay (already running?)\n");
         return false;
     }
@@ -448,9 +453,14 @@ void Ui::test_losses(TestResult &r) const {
         r.drop_l = static_cast<int>(lt.st.loss_n[0] - test_st.loss_n[0]);
         r.drop_r = static_cast<int>(lt.st.loss_n[1] - test_st.loss_n[1]);
     }
+    if (eye == 0) r.drop_l = 0; // not tracked
+    if (eye == 1) r.drop_r = 0;
 }
 
-void Ui::save() { save_results(res_path, res, inserts); }
+void Ui::save() {
+    save_results(res_path, res, inserts);
+    if (eye != kBothEyes) save_results(results_path(eye), results(), inserts);
+}
 
 void Ui::share_image() {
     Canvas c = draw(true);
@@ -503,7 +513,7 @@ void Ui::clear_results() {
     if (clear_armed == 0) {
         clear_armed = now_s();
     } else {
-        res = {};
+        results() = {};
         clear_armed = 0;
         save();
     }
@@ -512,6 +522,7 @@ void Ui::clear_results() {
 
 // Panel must stay hidden so scene keeps focus/gaze and clicks don't trigger calibration.
 void Ui::start_play() {
+    if (!near_far_ok()) play_opts.mode = PlayMode::CURSOR;
     g_link.send(play_opts.line());
     look_armed = false;
     hide_panel();
@@ -635,8 +646,9 @@ void Ui::on_scene_line(const std::string &l) {
             last = r;
             last_reason = count_reason();
             last_tracker = tracker_now();
+            last_eye = eye;
             if (last_reason == NotCounted::NONE) {
-                res[last_tracker][inserts] = r;
+                results()[last_tracker][inserts] = r;
                 save();
             }
             printf("test: %s\n", measures_str(r).c_str());

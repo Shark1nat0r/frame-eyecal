@@ -36,8 +36,6 @@ constexpr size_t kNb = GM_NFO, kNm = GM_NMAP; // debias and map design columns (
 
 using Vec3 = std::array<double, 3>;
 using Mat3 = std::array<double, 9>; // row-major
-const char *eye_name(int e) { return e == 0 ? "right" : "left"; }
-char eye_key(int e) { return e == 0 ? 'R' : 'L'; }
 
 Vec3 median3(const std::vector<Vec3> &v) {
     Vec3 m{};
@@ -335,8 +333,10 @@ bool parse_cam(const Json *x, CamModel &m) {
            get_nums(*x, "cy", &m.cy, 1) && get_nums(*x, "dist", m.dist, 5) && get_nums(h, "plus_x", m.plus_x, 3) &&
            get_nums(h, "plus_z", m.plus_z, 3) && get_nums(h, "position", m.pos, 3) && m.fx > 0 && m.fy > 0;
 }
-// Median live-model eye position (head frame, mm, [0]=right) over runs.
-bool fit_ecal(const std::string &conf, const std::vector<CalRun> &runs, double out[2][3]) {
+// Whether the fit covers eye e: eye is one of them or kBothEyes.
+bool fits(int eye, int e) { return eye == e || eye == kBothEyes; }
+// Median live-model eye position (head frame, mm, [0]=right) over runs, of the eyes fitted.
+bool fit_ecal(const std::string &conf, const std::vector<CalRun> &runs, int eye, double out[2][3]) {
     GmConf G{};
     if (gm_parse(&G, conf.c_str()) < 0) return false;
     std::vector<Vec3> eh[2];
@@ -347,7 +347,7 @@ bool fit_ecal(const std::string &conf, const std::vector<CalRun> &runs, double o
         std::vector<const CalFrame *> fr;
         fr.reserve(run.frames.size());
         for (const auto &f : run.frames)
-            if (f.eye == 0 || f.eye == 1) fr.push_back(&f); // indexes S[]
+            if ((f.eye == 0 || f.eye == 1) && fits(eye, f.eye)) fr.push_back(&f); // indexes S[]
         std::stable_sort(fr.begin(), fr.end(), [](const CalFrame *a, const CalFrame *b) { return a->t < b->t; });
         for (const CalFrame *f : fr) {
             const GmFeat g = gm_feat(f->f);
@@ -358,6 +358,7 @@ bool fit_ecal(const std::string &conf, const std::vector<CalRun> &runs, double o
         }
     }
     for (int e = 0; e < 2; e++) {
+        if (!fits(eye, e)) continue;
         if (eh[e].empty()) return false;
         const Vec3 m = median3(eh[e]);
         std::copy(m.begin(), m.end(), out[e]);
@@ -410,7 +411,7 @@ std::string base_conf(const CamCal &cal) {
     return s;
 }
 
-CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs) {
+CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs, int eye) {
     CustomFit F;
     std::string conf = base_conf(cal);
     GmConf G{};
@@ -419,6 +420,12 @@ CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs) {
         return F;
     }
     for (int e = 0; e < 2; e++) {
+        if (!fits(eye, e)) { // the shim wants every key, but never reads this eye
+            const double zero[kNb * 3] = {};
+            conf += line(eye_key(e), "B", zero, kNb * 3) + line(eye_key(e), "mu", zero, kNb);
+            conf += line(eye_key(e), "C", zero, 2 * kNm);
+            continue;
+        }
         std::vector<EyeRun> er;
         er.reserve(runs.size());
         for (const auto &run : runs) er.push_back(eye_run(G, e, run.frames));
@@ -451,13 +458,15 @@ CustomFit fit_custom(const CamCal &cal, const std::vector<CalRun> &runs) {
         conf += line(p, "B", d.B.data(), d.B.size()) + line(p, "mu", d.mu.data(), d.mu.size());
         conf += line(p, "C", C, 2 * kNm);
     }
-    double ecal[2][3];
-    if (!fit_ecal(conf, runs, ecal) || !finite_n(&ecal[0][0], 6)) {
+    double ecal[2][3] = {};
+    if (!fit_ecal(conf, runs, eye, ecal) || !finite_n(&ecal[0][0], 6)) {
         F.why = "Could not build a usable eye model from the recording. Adjust the headset fit and try again.";
         return F;
     }
-    for (int e = 0; e < 2; e++) conf += line(eye_key(e), "Ecal", ecal[e], 3);
+    for (int e = 0; e < 2; e++)
+        if (fits(eye, e)) conf += line(eye_key(e), "Ecal", ecal[e], 3);
     fit_open_min(runs, F.open_min);
+    if (eye == 0 || eye == 1) F.open_min[1 - eye] = F.open_min[eye];
     F.conf = conf;
     F.ok = true;
     return F;

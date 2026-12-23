@@ -123,6 +123,61 @@ int main(int argc, char **argv) {
         CHECK(rc_parse("geo 2\n", &rk) == 0, "other lines are not the recentre line");
     }
 
+    // One-eye mode: conf line, and an output that never depends on the other eye
+    {
+        int one = 0;
+        CHECK(tier_one_parse("one_eye R\n", &one) == 1 && one == 1 && tier_one_parse("one_eye L\n", &one) == 1 && one == 2, "one_eye line read");
+        CHECK(tier_one_parse("one_eye B\n", &one) == -1 && tier_one_parse("one_eye L 1\n", &one) == -1 && one == 2 &&
+                  tier_one_parse("open_min 0.3 0.4\n", &one) == 0,
+              "  another eye or a surplus value refused, kept; other lines are not the one_eye line");
+        ShimCfg c = SHIM_CFG_DEF;
+        c.rc.on = 1;
+        c.tier.open_min[0] = 0.3f; c.tier.open_min[1] = 0.5f;
+        ShimCfg c2 = c;
+        tier_one_cfg(&c2);
+        CHECK(!memcmp(&c, &c2, sizeof c), "  without the line the conf stays as it is");
+        c.one_eye = 2;
+        tier_one_cfg(&c);
+        CHECK(c.rc.on && c.tier.open_min[0] == 0.5f && c.tier.open_min[1] == 0.5f, "  left only: the left eye's openness floor for both, re-centre kept");
+
+        GmConf *G = variant(NULL, NULL);
+        for (int e = 0; G && e < 2; e++) {
+            TierOut o[3] = {{0}};
+            for (int bad = 0; bad < 3; bad++) {   // the other eye: open, closed, missing (no snapshot, NaN pupil)
+                tier_reset();
+                TierSnap s = {0};
+                s.G = *G;
+                for (int k = 0; k < 2; k++) {
+                    s.have[k] = k == e || bad != 2;
+                    s.diam[k] = 42;
+                    s.o0[k][2] = -1;
+                    s.E[k][0] = k ? 1 : -1; s.E[k][2] = 40;
+                }
+                tier_snap_write(&s);
+                g_conf = (ShimCfg)SHIM_CFG_DEF;
+                g_conf.geo_mode = 2;
+                g_conf.one_eye = e + 1;
+                tier_one_cfg(&g_conf);
+                float x[2][NET_N];
+                const float *eo[2] = {x[0], x[1]};
+                for (int i = 0; i < 100; i++) {
+                    eo_set(x[e], 0.05f, 0.02f, 0.8f);
+                    eo_set(x[1 - e], bad == 2 ? NAN : -0.2f, 0.1f, bad ? 0.0f : 0.8f);
+                    tier_frame(eo, 100 + i / 72.0, 1);
+                }
+                tier_out_read(&o[bad]);
+            }
+            CHECK(o[0].t > 101 && isfinite(o[0].yaw) && !memcmp(&o[0], &o[1], sizeof o[0]) && !memcmp(&o[0], &o[2], sizeof o[0]),
+                  "one eye (%s): live gaze (%.2f %.2f), the same with the other eye open, closed or missing", e ? "left" : "right", o[0].yaw, o[0].pitch);
+            CHECK(o[0].dist == 2, "  fixed distance (%.3f m)", o[0].dist);
+        }
+        free(G);
+        g_conf = (ShimCfg)SHIM_CFG_DEF;
+        g_tier_one = 0;
+        tier_reset();
+        memset(&g_tier_cur, 0, sizeof g_tier_cur);
+    }
+
     // One-Euro filter behaviour
     {
         EuroCfg c = {1.0f, 0.0f, 1.0f, 1};

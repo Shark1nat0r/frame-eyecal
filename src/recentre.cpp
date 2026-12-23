@@ -27,10 +27,13 @@
 #include "../shim/shim_proto.h"
 #include "canvas.h"
 #include "common.h"
+#include "custom_cal.h"
 #include "geometry.h"
 #include "proc.h"
 #include "targets.h"
+#include "test_result.h"
 #include "tracker_switch.h"
+#include "vr_settings.h"
 
 namespace {
 constexpr double kDist = 2; // m
@@ -205,6 +208,7 @@ class Overlay {
     bool ready(const ShimStatus &s);
     std::optional<Ask> prompt_click();
     void serve(uint32_t req);
+    void follow_setting();
 };
 
 bool Overlay::setup() {
@@ -360,6 +364,17 @@ Ask Overlay::show_dot(uint32_t req) {
     return end;
 }
 
+void Overlay::follow_setting() {
+    const int eye = tracked_eye(conf_eye(read_text(active_conf_path())));
+    if (conf_follows(eye)) return;
+    vr::VROverlayHandle_t panel = vr::k_ulOverlayHandleInvalid;
+    if (ov_->FindOverlay(kPanelOverlay, &panel) == vr::VROverlayError_None) return; // the open app writes active.conf
+    Results res;
+    bool inserts = false;
+    load_results(results_path(), res, inserts);
+    follow_eye(eye, inserts, load_choice(choice_path()).recentre);
+}
+
 int Overlay::run() {
     if (!setup()) {
         say("cannot create the overlays or %s", SHIM_RC_PATH);
@@ -368,7 +383,12 @@ int Overlay::run() {
     std::this_thread::sleep_for(std::chrono::milliseconds(300)); // let raw textures upload before first show
     uint32_t last_req = 0;
     int last_state = -1;
+    double eye_t = 0;
     for (;;) {
+        if (now_s() - eye_t >= 2) { // SteamVR's one-eye setting can change while the panel is closed
+            eye_t = now_s();
+            follow_setting();
+        }
         vr::VREvent_t ev{};
         while (vr::VRSystem()->PollNextEvent(&ev, sizeof ev))
             if (ev.eventType == vr::VREvent_Quit) return 0;

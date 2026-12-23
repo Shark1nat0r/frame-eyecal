@@ -10,6 +10,7 @@
 #include "../shim/shim_proto.h"
 #include "canvas.h"
 #include "common.h"
+#include "custom_fit.h"
 #include "playground.h"
 #include "targets.h"
 #include "test_result.h"
@@ -139,6 +140,10 @@ const InfoText kInfo[] = {
      "Keeps the eye cameras at 90 fps whenever you wear the headset. By default, SteamVR lowers them to 60 fps while "
      "streaming (72 fps at 144 Hz) and 15 fps when idle. Foveated streaming updates faster with it on, using a bit "
      "more battery."},
+    {"eye", "One-eye tracking",
+     "SteamVR is set to track only your dominant eye. Calibrations and results are kept separate for each eye and for "
+     "both eyes. One eye can't tell how far away you look, so it is a bit less exact up close. "
+     "To change it, open SteamVR's settings, show advanced settings and go to Accessibility."},
     {"rc", "Auto recenter",
      "If you put the headset on in a noticeably different position, a prompt asks you to look at a single dot for a "
      "few seconds to realign your gaze. It waits until you leave any game, remembers that fit for next time, and never "
@@ -248,7 +253,7 @@ Ui::MenuStatus Ui::menu_status() const {
         return fmt("Last test: off by %s° (%s)", acc_str(r.acc).c_str(), rating(r.acc));
     };
     if (custom_running()) {
-        const auto &r = res[kCustomTracker][inserts];
+        const auto &r = results()[kCustomTracker][inserts];
         if (ccal_now().created == 0)
             return {"Calibrate custom tracker", "About 35 seconds, just look at dots", "cal", kWarn};
         if (live.status_ok && !live.st.cal_on && live.st.why[0])
@@ -262,7 +267,7 @@ Ui::MenuStatus Ui::menu_status() const {
     if (cal_stale)
         return inserts ? MenuStatus{"Calibrated without inserts", "Calibrate again with inserts", "cal", kWarn}
                        : MenuStatus{"Calibrated with inserts", "Calibrate again without inserts", "cal", kWarn};
-    const auto &r = res[kStockTracker][inserts];
+    const auto &r = results()[kStockTracker][inserts];
     if (r.when == 0) return {"Calibrated", "Now test how well it works", "test", kGood};
     return {"Calibrated", last_test(r), "compare", kGood};
 }
@@ -284,6 +289,7 @@ void Ui::draw_menu(Canvas &c) {
     btn(664, "exit", "Exit", 642, 862, Kind::QUIET);
     if (cam_fps >= 0 && cam_fps < 30)
         c.text(fmt("Eye cameras are slow right now (%.0f fps)", cam_fps), kTex / 2, 780, 3, kWarn);
+    if (eye != kBothEyes) c.text(std::string("Eye tracking: ") + one_eye_text(eye), kTex / 2, 830, 3, kDim);
     btn(880, "tracker", std::string("Tracker: ") + tracker_label() + "  ›", 162, 502, k("tracker", Kind::QUIET), 68);
     btn(880, "settings", inserts ? "Lens inserts: Yes  ›" : "Lens inserts: No  ›", 522, 862, Kind::QUIET, 68);
 }
@@ -342,6 +348,7 @@ void Ui::draw_test_done(Canvas &c) {
     if (last_reason != NotCounted::OTHER) {
         tested = last_tracker == kCustomTracker ? "Custom tracker" : "Standard tracker";
         tested += inserts ? "  •  With lens inserts" : "  •  No lens inserts";
+        if (last_eye != kBothEyes) tested += std::string("  •  ") + one_eye_text(last_eye);
     }
     c.text(tested, kTex / 2, 34, 3, kDim);
     terms_btn();
@@ -399,11 +406,17 @@ void compare_column(Canvas &c, int x, const char *head, const TestResult &r, boo
 }
 } // namespace
 
+std::string Ui::compare_title(bool share) const {
+    std::string t = share ? "Steam Frame eye tracking" : "Results";
+    if (eye == kBothEyes) return t;
+    return t + ", " + eye_name(eye) + " eye";
+}
+
 void Ui::draw_compare(Canvas &c, bool share) {
-    c.text(share ? "Steam Frame eye tracking" : "Results", kTex / 2, 24, 5, kText);
+    c.text(compare_title(share), kTex / 2, 24, 5, kText);
     if (!share) terms_btn();
     // j = inserts * 2 + tracker
-    auto at = [&](int j) -> const TestResult & { return res[j % 2][j / 2]; };
+    auto at = [&](int j) -> const TestResult & { return results()[j % 2][j / 2]; };
     bool any = false;
     for (int j = 0; j < 4; j++) any |= at(j).when > 0;
     if (!any && !share) {
@@ -452,7 +465,7 @@ void Ui::draw_compare(Canvas &c, bool share) {
 void Ui::compare_versions(Canvas &c) const {
     auto list = [&](std::string TestResult::*m) {
         std::vector<std::string> v;
-        for (const auto &row : res)
+        for (const auto &row : results())
             for (const TestResult &x : row) {
                 if (x.when == 0) continue;
                 std::string s = (x.*m).empty() ? "unknown" : x.*m;
@@ -577,16 +590,17 @@ void Ui::switch_row(Canvas &c, int y, const char *label, const char *sub, const 
 
 void Ui::draw_play_menu(Canvas &c) {
     c.text("Try it out", kTex / 2, 46, 6, kText);
-    const bool depth = play_opts.mode == PlayMode::DEPTH;
+    const bool depth = play_opts.mode == PlayMode::DEPTH && near_far_ok();
     btn(128, "mode_0", "Follow my eyes", 60, 502, depth ? Kind::QUIET : Kind::SELECTED);
     Kind near_far = depth ? Kind::SELECTED : Kind::QUIET;
-    if (!rec_ok) near_far = Kind::DISABLED;
+    if (!near_far_ok()) near_far = Kind::DISABLED;
     btn(128, "mode_1", "Near and far", 522, 964, near_far);
     const char *what = depth ? "Look at a near frame, then a far square. The one you look at lights up."
                              : "A square follows where the headset thinks you look.";
     int y = c.para(what, 224, 3, kText, 60);
     y = c.para("Tilt your head down any time to come back here.", y + 6, 3, kDim, 60);
     if (!rec_ok) y = c.para("Near and far is not supported on this SteamVR version.", y + 6, 3, kWarn, 60);
+    else if (!near_far_ok()) y = c.para("Near and far needs both eyes.", y + 6, 3, kDim, 60);
     c.fill(60, y + 18, kTex - 60, y + 20, kDivider);
     y += 40;
     auto row = [&](const char *label, const char *sub, const char *key, int value,
@@ -610,6 +624,12 @@ void Ui::draw_settings(Canvas &c) {
     tracker_row(c, 148, x0, x1);
     lens(c, 246, x0, x1);
     int y = 344;
+    if (eye != kBothEyes) { // SteamVR's setting, only shown here
+        row_label(c, y, x0, "One-eye tracking", "Turned on in SteamVR's settings");
+        help_btn(x1 - 352, y + 14, "eye");
+        c.text(one_eye_text(eye), x1 - 142, y + 27, 3, kText);
+        y += 98;
+    }
     if (choice.tracker == Tracker::CUSTOM && custom_available()) {
         toggle_row(c, y, x0, x1, "Auto recenter", "Prompts to look at a dot if fit changes", "rc", choice.recentre,
                    "Off", "On");
@@ -680,6 +700,14 @@ void Ui::draw_stock_card(Canvas &c) {
     btn(kCardBottom - 104, "use_stock", l, kLx0 + 24, kLx1 - 24, k);
 }
 
+// Which calibration the custom tracker uses. In one-eye mode it can be that eye's part of the two-eye one.
+static std::string cal_text(const StoredCal &cal, int eye) {
+    const std::string date = date_str(cal.created);
+    if (eye == kBothEyes) return "Calibrated " + date;
+    if (cal.eye == eye) return fmt("Calibrated for your %s eye %s", eye_name(eye), date.c_str());
+    return fmt("Uses the %s eye from your two-eye calibration, %s", eye_name(eye), date.c_str());
+}
+
 void Ui::draw_custom_card(Canvas &c) {
     const bool custom = choice.tracker == Tracker::CUSTOM, busy = sw_job != nullptr, usable = custom_why.empty();
     card(c, kRx0, kRx1, custom);
@@ -695,7 +723,8 @@ void Ui::draw_custom_card(Canvas &c) {
     const StoredCal &cal = ccal_now();
     const bool calibrated = cal.created != 0;
     if (!usable) c.para(custom_why, y + 18, 3, kWarn, rm, kRx0 + 24);
-    else if (calibrated) c.text("Calibrated " + date_str(cal.created), kRx0 + 24, y + 18, 3, kGood, false);
+    else if (calibrated && eye != kBothEyes) c.para(cal_text(cal, eye), y + 18, 3, kGood, rm, kRx0 + 24);
+    else if (calibrated) c.text(cal_text(cal, eye), kRx0 + 24, y + 18, 3, kGood, false);
     else c.text("Needs calibration (~35 s)", kRx0 + 24, y + 18, 3, kDim, false);
     const bool avail = custom_available();
     std::string l = calibrated ? "Use custom" : "Calibrate to use";
@@ -764,6 +793,13 @@ void Ui::draw_ccal_intro(Canvas &c) {
     if (!cal.created)
         what = selected ? "There is no calibration for this lens setting yet."
                         : "When it finishes, the custom tracker takes over.";
+    if (eye != kBothEyes) {
+        const char *name = eye_name(eye);
+        if (cal.eye == eye)
+            what = fmt("This replaces your %s-eye calibration from %s.", name, date_str(cal.created).c_str());
+        else what = fmt("Calibrates only your %s eye.", name);
+        if (cal.eye != eye && cal.created) what += " Your two-eye calibration is kept.";
+    }
     if (inserts) what += " Saved for lens inserts.";
     c.para(what, y + 26, 3, kDim, kMargin);
     c.fill(kMargin, 496, kTex - kMargin, 498, kCardEdge);
@@ -778,7 +814,9 @@ void Ui::draw_ccal_done(Canvas &c) {
     if (!cfit.ok) {
         c.text("Calibration failed", kTex / 2, 60, 6, kWarn);
         c.para(cfit.why, 220, 4, kText, kMargin);
-        c.para(ccal_now().created ? "Your calibration from " + date_str(ccal_now().created) + " stays in use."
+        const bool shared = ccal_now().eye != eye;
+        c.para(ccal_now().created ? (shared ? "Your two-eye calibration from " : "Your calibration from ") +
+                                        date_str(ccal_now().created) + " stays in use."
                                   : "The standard tracker stays in use.",
                440, 3, kDim, kMargin);
         two("ccal_start", "Try again", Kind::PRIMARY, "menu", "Menu", Kind::NORMAL);

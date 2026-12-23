@@ -73,10 +73,12 @@ Json cam_json(const CamModel &c) {
 } // namespace
 
 std::string custom_dir() { return data_dir() + "/custom"; }
-std::string cal_path(bool inserts) { return custom_dir() + (inserts ? "/inserts.json" : "/bare.json"); }
+std::string cal_path(bool inserts, int eye) {
+    return custom_dir() + (inserts ? "/inserts" : "/bare") + eye_suffix(eye) + ".json";
+}
 std::string active_conf_path() { return custom_dir() + "/active.conf"; }
 std::string active_model_path() { return custom_dir() + "/active-model.conf"; }
-std::string recentre_path() { return custom_dir() + "/recentre"; }
+std::string recentre_path(int eye) { return custom_dir() + "/recentre" + eye_suffix(eye); }
 
 namespace {
 void ensure_custom_dir() { mkdir_p(custom_dir()); }
@@ -104,6 +106,7 @@ bool save_cal(const std::string &path, const StoredCal &c) {
               {"camera", cam},
               {"model", c.model}};
     if (open_min_ok(c.open_min[0]) && open_min_ok(c.open_min[1])) j["open_min"] = {c.open_min[0], c.open_min[1]};
+    if (c.eye != kBothEyes) j["eye"] = c.eye;
     j["runs"] = std::move(runs); // avoid copying frames via initializer_list
     ensure_custom_dir();
     return write_json(path, j, -1);
@@ -134,6 +137,7 @@ bool load_cal_json(const Json &j, StoredCal &c) {
     if (!get(j, "created", created) || !get(j, "fit_version", x.fit_version)) return false;
     x.created = static_cast<std::time_t>(created);
     get(j, "app", x.app_version);
+    if (member(j, "eye") && (!get(j, "eye", x.eye) || (x.eye != 0 && x.eye != 1))) return false;
     get(j, "model", x.model);
     if (double ipd = 0; get(j, "ipd", ipd) && ipd_ok(ipd)) x.ipd = ipd;
     const Json *om = member(j, "open_min");
@@ -166,8 +170,9 @@ bool load_cal(const std::string &path, StoredCal &c) {
 }
 
 StoredCal make_cal(const CustomFit &f, const CamCal &cam, std::vector<CalRun> runs, const std::string &app_version,
-                   double ipd) {
+                   double ipd, int eye) {
     StoredCal c;
+    c.eye = eye;
     c.created = std::time(nullptr);
     c.app_version = app_version;
     c.fit_version = kFitVersion;
@@ -182,7 +187,7 @@ StoredCal make_cal(const CustomFit &f, const CamCal &cam, std::vector<CalRun> ru
 
 bool refit_if_needed(StoredCal &c) {
     if (c.created == 0 || c.fit_version == kFitVersion) return false;
-    const CustomFit f = fit_custom(c.cam, c.runs);
+    const CustomFit f = fit_custom(c.cam, c.runs, c.eye);
     if (!f.ok) {
         c = StoredCal{};
         return true;
@@ -204,28 +209,62 @@ Refit load_and_refit(const std::string &path, StoredCal &c, long long *failed_cr
     return Refit::FAILED;
 }
 
-std::string cal_id(const StoredCal &c, bool inserts) {
-    return fmt("%lld-%s-f%d", static_cast<long long>(c.created), inserts ? "inserts" : "bare", c.fit_version);
+std::string cal_id(const StoredCal &c, bool inserts, int eye) {
+    return fmt("%lld-%s-f%d%s", static_cast<long long>(c.created), inserts ? "inserts" : "bare", c.fit_version,
+               eye_suffix(eye).c_str());
+}
+
+namespace {
+constexpr char kOneEyeKey[] = "\none_eye ";
+// The model without the slip detector, which compares the two eyes. The rate burst stays, for each put-on.
+std::string one_eye_model(std::string model) {
+    std::vector<std::string> lines;
+    take_lines(model, lines);
+    std::string out;
+    for (const std::string &l : lines)
+        if (l.rfind("sh_", 0) != 0) out += l + "\n";
+    return out;
+}
+} // namespace
+
+int conf_eye(const std::string &conf) {
+    const size_t k = conf.find(kOneEyeKey);
+    if (k == std::string::npos) return kBothEyes;
+    return conf.compare(k + sizeof kOneEyeKey - 1, 1, "R") == 0 ? 0 : 1;
+}
+
+bool conf_follows(int eye) {
+    const std::string conf = read_text(active_conf_path());
+    return conf.empty() || conf_eye(conf) == eye;
+}
+
+void follow_eye(int eye, bool inserts, bool recentre) {
+    if (conf_follows(eye)) return;
+    StoredCal c;
+    if (eye == kBothEyes || !load_cal(cal_path(inserts, eye), c)) load_cal(cal_path(inserts), c);
+    write_active_conf(c, inserts, recentre, eye);
 }
 
 // geo 2 3.6: 3.6 pairs/s (+ burst on slip); euro: One-Euro filter;
 // recentre 2 20 12 3 6: 2mm trigger, 20s settle, 12s timeout, 3s collect start, 6px steady.
-bool write_active_conf(const StoredCal &c, bool inserts, bool recentre) {
+bool write_active_conf(const StoredCal &c, bool inserts, bool recentre, int eye) {
     ensure_custom_dir();
     std::string text;
     if (c.created == 0) {
         text = "# Frame-EyeCal custom tracker: no calibration for this lens setting, the stock tracker's output (with "
                "its click calibration)\nid none\n";
     } else {
-        if (read_text(active_model_path()) != c.model && !write_atomic(active_model_path(), c.model)) return false;
-        text = "# Frame-EyeCal custom tracker (written by the app)\nid " + cal_id(c, inserts) +
+        const std::string model = eye == kBothEyes ? c.model : one_eye_model(c.model);
+        if (read_text(active_model_path()) != model && !write_atomic(active_model_path(), model)) return false;
+        text = "# Frame-EyeCal custom tracker (written by the app)\nid " + cal_id(c, inserts, eye) +
                "\ngeo 2 3.6\ngeoconf active-model.conf\neuro 1 0.6 1\n";
         // Shim defaults to 64.5 mm IPD and 0.45 open_min if omitted.
         if (ipd_ok(c.ipd)) text += fmt("ipd %.4f\n", c.ipd);
         if (open_min_ok(c.open_min[0]) && open_min_ok(c.open_min[1]))
             text += fmt("open_min %.3f %.3f\n", c.open_min[0], c.open_min[1]);
-        if (recentre) text += "recentre 2 20 12 3 6\nrcsave " + recentre_path() + "\n";
+        if (recentre) text += "recentre 2 20 12 3 6\nrcsave " + recentre_path(eye) + "\n";
     }
+    if (eye != kBothEyes) text += fmt("one_eye %c\n", eye_key(eye)); // also without a calibration, for conf_eye
     // Avoid rewriting unchanged file so shim does not reload.
     if (read_text(active_conf_path()) == text) return true;
     return write_atomic(active_conf_path(), text);

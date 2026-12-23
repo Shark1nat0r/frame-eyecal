@@ -182,8 +182,9 @@ typedef struct {
     RcCfg rc;
     EuroCfg eu;
     int geo_mode;   // 0 off, 1 measure, 2 on; final (0 without a model or the per-frame hook)
+    int one_eye;    // 0 both eyes; 1 right, 2 left only (SteamVR's "Track Dominant Eye Only"): tier_one_*
 } ShimCfg;
-#define SHIM_CFG_DEF {TIER_DEF, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0}, 0}
+#define SHIM_CFG_DEF {TIER_DEF, {0, 0, 0, 0, 0, 0}, {0, 0, 0, 0}, 0, 0}
 static ShimCfg g_conf = SHIM_CFG_DEF;
 static uint32_t g_conf_seq = 2;
 static void conf_set(const ShimCfg *c) { seq_write(&g_conf_seq, &g_conf, c, sizeof *c); }
@@ -317,6 +318,37 @@ static int tier_kind(const TierState *S, int on, int fresh, int held, int held_o
     return held_ok ? SHIM_TIER_HELD : SHIM_TIER_CAP;
 }
 
+// One-eye mode (conf `one_eye`): the tracked eye stands in for both, so every two-eye rule below sees the same eye twice
+// and the other eye is never read. Nothing here runs in two-eye mode.
+// Returns 1 stored, -1 refused, 0 another line
+static int tier_one_parse(const char *line, int *one_eye) {
+    if (strncmp(line, "one_eye ", 8)) return 0;
+    char c = 0, x = 0;
+    if (sscanf(line, "one_eye %c %c", &c, &x) != 1 || (c != 'R' && c != 'L')) return -1;
+    *one_eye = c == 'R' ? 1 : 2;
+    return 1;
+}
+// After the last conf line: the tracked eye's openness floor for both, a fixed 2 m
+static void tier_one_cfg(ShimCfg *c) {
+    if (!c->one_eye) return;
+    const int e = c->one_eye - 1;
+    c->tier.open_min[1 - e] = c->tier.open_min[e];
+    c->tier.dmax = 2;   // one eye cannot tell the distance: the same ray twice always gives dmax
+}
+static const TierSnap *tier_one_snap(const TierSnap *s, int e) {
+    static TierSnap m;   // gate thread
+    m = *s;
+    const int x = 1 - e;
+    m.G.e[x] = s->G.e[e];
+    m.have[x] = s->have[e];
+    m.diam[x] = s->diam[e];
+    memcpy(m.E[x], s->E[e], sizeof m.E[x]);
+    memcpy(m.o0[x], s->o0[e], sizeof m.o0[x]);
+    memcpy(m.poff[x], s->poff[e], sizeof m.poff[x]);
+    return &m;
+}
+static int g_tier_one;   // gate thread: the one_eye the tier state belongs to
+
 // eo: network output (NET_*), model order [0] R, [1] L; t: CLOCK_MONOTONIC (s); on: geo mode 2
 static void tier_frame(const float *eo[2], double t, int on) {
     const ShimCfg *cf = conf_read(&g_conf_gate);
@@ -325,6 +357,13 @@ static void tier_frame(const float *eo[2], double t, int on) {
     static unsigned k_cpu;   // gate thread
     const int timed = k_cpu++ % TIER_CPU_EVERY == 0;
     const double c0 = timed ? clock_s(CLOCK_THREAD_CPUTIME_ID) : 0;
+    if (cf->one_eye != g_tier_one) {   // the re-centre offsets belong to the old mode too: a new put-on test
+        tier_reset();
+        rc_off(t);
+        g_tier_one = cf->one_eye;
+    }
+    const float *one[2];
+    if (cf->one_eye) { one[0] = one[1] = eo[cf->one_eye - 1]; eo = one; }
     double dt = S->t > 0 ? t - S->t : 0;
     if (dt < 0 || dt > 2.0) { tier_reset(); dt = 0; }
     S->t = t;
@@ -332,7 +371,7 @@ static void tier_frame(const float *eo[2], double t, int on) {
         uint32_t q = tier_snap_read(&g_tier_cur.s);
         if (q) g_tier_cur.seq = q;
     }
-    const TierSnap *sn = &g_tier_cur.s;
+    const TierSnap *sn = cf->one_eye ? tier_one_snap(&g_tier_cur.s, cf->one_eye - 1) : &g_tier_cur.s;
     EyeGateOut g[2];
     GmOut mo[2];
     int ok[2];

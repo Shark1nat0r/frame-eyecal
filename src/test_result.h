@@ -3,6 +3,8 @@
 #include <array>
 #include <string>
 
+#include "custom_fit.h"
+
 // 3x3 directions, row-major (top-left to bottom-right)
 inline constexpr int kGrid = 9;
 
@@ -25,6 +27,7 @@ inline constexpr int kStockTracker = 0, kCustomTracker = 1;
 using Results = std::array<std::array<TestResult, 2>, 2>;
 
 // tests.json v1: omits "tracker" for stock (back-compat), skips old "calibrated":false entries, null = no data.
+std::string results_path(int eye = kBothEyes);
 void load_results(const std::string &path, Results &res, bool &inserts);
 bool save_results(const std::string &path, const Results &res, bool inserts);
 // Migrates lens inserts flag from legacy <=v1.0.1 results.txt; rest of file is incompatible.
