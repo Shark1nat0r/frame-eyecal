@@ -239,10 +239,7 @@ Ui::MenuStatus Ui::menu_status() const {
     case TrackerState::OTHER:
         return {"Another app's eye tracker is running", "Frame-EyeCal leaves it alone", "", kWarn};
     case TrackerState::PAUSED:
-        return {"Custom tracker paused",
-                custom_why == kElsewhereWhy ? std::string("SteamVR in another folder (Standard is running)")
-                                            : fmt("Needs SteamVR %s (Standard is running)", kCustomSteamVR),
-                "tracker", kWarn};
+        return {"Custom tracker paused", "Standard is running. See tracker settings.", "tracker", kWarn};
     case TrackerState::FAILED: return {"Could not switch eye tracker", sw_err, "tracker", kWarn};
     case TrackerState::SWITCHING:
     case TrackerState::STARTING: return {"Switching eye tracker...", "One moment", "", kDim};
