@@ -30,7 +30,8 @@ with 7 clicks, or switch to an optional **Custom** eye tracker with a saved cali
 
 ## Tested on
 
-SteamOS 0.5.11 (build 20261201.6121205) with SteamVR 2.19.5. Other versions may work, but are untested.
+SteamOS 0.5.11 (build 20261201.6121205) with SteamVR 2.19.5. SteamVR 2.19.7 on the SteamOS 0.5.12 beta
+uses the same tracker layout. Custom calibration on the beta still needs testing.
 
 ## Install, update, uninstall
 
@@ -107,9 +108,8 @@ Technical details (hooks, 3D model, calibration, limits, dropped ideas): [docs/c
   Custom uses that eye from your two-eye calibration. One eye can't tell how far away you look, so gaze is a bit
   less exact up close. For the same wearer, Custom reached ~0.4 to 0.8° with one eye (vs. ~2.3 to 3.4° for
   Standard, both with inserts).
-- **Version lock:** Locked to the exact SteamVR eye tracking binary it was built for (shipped in SteamVR
-  2.19.5). SteamOS/SteamVR updates that don't touch that binary keep working. If an update replaces it, the
-  custom tracker pauses automatically and falls back to Standard until Frame-EyeCal is updated.
+- **Version lock:** Custom requires an exact match for a supported tracker build from SteamVR 2.19.5 or
+  2.19.7. If an update installs an unknown tracker build, Custom pauses and falls back to Standard.
 - **Bug reports:** Don't report eye tracking bugs to Valve while Custom is enabled. Switch back to Standard
   first and verify the problem is still there.
 

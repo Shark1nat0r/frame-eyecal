@@ -1,6 +1,6 @@
 # Custom eye tracker: how it works
 
-Technical notes on the **Custom** tracker (SteamOS 0.5.11 / SteamVR 2.19.5). For user-facing info and headline
+Technical notes on the **Custom** tracker (SteamVR 2.19.5 and 2.19.7). For user-facing info and headline
 accuracy numbers, see the [README](../README.md).
 
 ## Overview
@@ -50,10 +50,10 @@ flowchart LR
   after swaps, and keeps the `--recentre` overlay running. Stops ours if `vrserver` exits or if another tracker runs
   alongside ours. Three swaps in 10 min pause the watchdog for 10 min. Leaves alone any tracker with another tool's
   `LD_PRELOAD` or a SteamVR outside `/opt/steamvr`.
-- **Version lock:** the shim checks the executable's GNU Build-ID (`55201769…`), the first 16 bytes of the hooked
-  function, and the version word (`5`) and size (`>= 0x157 + 0xebc`) of `eye-server.mmap`. Any mismatch leaves the shim
-  passive and Valve's output passes through untouched. The app runs the same Build-ID check (`--tracker-check`) before
-  swapping.
+- **Version lock:** the app (`--tracker-check`) and shim use the same list of exact GNU build IDs in
+  [tracker_builds.h](../shim/tracker_builds.h). Both supported builds share the layout below. The shim also checks
+  the first 16 bytes of the hooked function, and the version word (`5`) and size (`>= 0x157 + 0xebc`) of
+  `eye-server.mmap`. On mismatch, Valve's output passes through unchanged.
 - **Gate hook:** the first 4 instructions (16 bytes) of Valve's per-eye gate (`0xf0958`) are copied to an executable
   trampoline (with a jump back to `+0x10`), and `0xf0958` is patched to jump to `gate_hook`, which calls the trampoline
   and returns Valve's result unchanged. At the right-eye call site (`0x10f4e4`), the 2nd argument `v` points to

@@ -57,7 +57,9 @@ TEST(build_id_of_this_test_binary) {
     const std::string id = elf_build_id("/proc/self/exe");
     CHECK(id.empty() || id.size() == 40 || id.size() == 16);
     CHECK(elf_build_id("/nonexistent").empty());
-    CHECK(known_tracker_build(kTrackerBuild));
+    CHECK(known_tracker_build("55201769d7c505d90545cc14565486a5431fff04"));
+    CHECK(known_tracker_build("9e2e6d9d18d978c735e81b1ebc0bd3582fad794d"));
+    CHECK(!known_tracker_build("9e2e6d9d18d978c735e81b1ebc0bd3582fad794e"));
     CHECK(known_tracker_build("d2a22aee3fe83919b4e92799e5c22bac445e76b8"));
     CHECK(!known_tracker_build(""));
 }

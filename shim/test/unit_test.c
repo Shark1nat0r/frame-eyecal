@@ -26,6 +26,23 @@ int main(int argc, char **argv) {
     }
     if (!read_file(argv[1], g_conf_txt, sizeof g_conf_txt)) return 2;
 
+    // Only the two exact 20-byte GNU build IDs use this layout.
+    {
+        const uint8_t stable[] = {
+            0x55, 0x20, 0x17, 0x69, 0xd7, 0xc5, 0x05, 0xd9, 0x05, 0x45,
+            0xcc, 0x14, 0x56, 0x54, 0x86, 0xa5, 0x43, 0x1f, 0xff, 0x04,
+        };
+        uint8_t beta[] = {
+            0x9e, 0x2e, 0x6d, 0x9d, 0x18, 0xd9, 0x78, 0xc7, 0x35, 0xe8,
+            0x1b, 0x1e, 0xbc, 0x0b, 0xd3, 0x58, 0x2f, 0xad, 0x79, 0x4d,
+        };
+        CHECK(supported_build(stable, sizeof stable), "SteamVR 2.19.5");
+        CHECK(supported_build(beta, sizeof beta), "SteamVR 2.19.7");
+        CHECK(!supported_build(beta, sizeof beta - 1), "truncated build ID stays passive");
+        beta[19] ^= 1;
+        CHECK(!supported_build(beta, sizeof beta), "unknown build ID stays passive");
+    }
+
     // dsp_service socket drain
     {
         int sp[2];
