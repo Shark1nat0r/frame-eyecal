@@ -132,6 +132,26 @@ screenshots is removed by `uninstall.sh`.
 
 ## Build
 
+### Nix
+
+On x86_64 Linux or aarch64 Linux with flakes enabled, run these from the repository root.
+
+```sh
+nix build
+(cd result && sha256sum -c frame-eyecal.tar.gz.sha256)
+nix flake check -L
+```
+
+The build produces `result/frame-eyecal.tar.gz` for SteamOS and runs the arm64 shim tests. On x86_64 it
+cross-compiles and runs those tests under QEMU user mode without requiring binfmt registration.
+The check also runs the native unit tests and tracker script tests. The optional recorded-frame test needs
+separate test data and is skipped in the sandbox.
+
+When updating the SDK or JSON pins, set the SDK derivation's `outputHash` to `lib.fakeHash` and run
+`nix build`. Copy the reported hash into `flake.nix` and rerun the build.
+
+### Container
+
 Requires rootless `podman` and `qemu-aarch64` binfmt (Ubuntu: `qemu-user-binfmt`). The container cross-compiles; only
 the arm64 tests run under qemu.
 

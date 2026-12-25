@@ -19,5 +19,5 @@ mkdir -p "$objdir"
 rm -f "$objdir"/*.o
 # SC2086: source paths have no spaces, split on purpose; SC2016: the inner sh expands them.
 # shellcheck disable=SC2086,SC2016
-printf '%s\n' $srcs | xargs -P "$(nproc)" -I{} sh -c \
+printf '%s\n' $srcs | xargs -P "${NIX_BUILD_CORES:-$(nproc)}" -I{} sh -c \
     'src=$1 dir=$2; shift 2; exec g++ "$@" -c -o "$dir/$(printf %s "${src%.*}" | tr / _).o" "$src"' sh {} "$objdir" "$@"

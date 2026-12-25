@@ -6,7 +6,7 @@ tools/openvr-sdk.sh
 tools/nlohmann-json.sh
 sdk=build/sdk
 # SteamVR ships libopenxr_loader.so (no .so.1); link against a copy with that soname.
-cp -L /usr/lib/aarch64-linux-gnu/libopenxr_loader.so.1 "$sdk/libopenxr_loader.so"
+install -m 755 "${OPENXR_LOADER:-/usr/lib/aarch64-linux-gnu/libopenxr_loader.so.1}" "$sdk/libopenxr_loader.so"
 patchelf --set-soname libopenxr_loader.so "$sdk/libopenxr_loader.so"
 shim/build.sh &
 shim_build=$!

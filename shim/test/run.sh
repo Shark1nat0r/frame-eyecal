@@ -50,11 +50,28 @@ expect() {
         fails=$((fails + 1))
     fi
 }
-run() { LD_PRELOAD="$t/shim_test.so" FRAME_EYECAL_CONF="$t/c.conf" "$t/harness" 2>&1; }
+# Cross builds can run the tests without a system-wide binfmt registration.
+# Pass the guest preload to QEMU so the host loader never tries to load it.
+run_arm() {
+    if [ -n "${QEMU_AARCH64:-}" ]; then
+        "$QEMU_AARCH64" "$@"
+    else
+        "$@"
+    fi
+}
+run() {
+    lib=${1:-$t/shim_test.so}
+    harness=${2:-$t/harness}
+    if [ -n "${QEMU_AARCH64:-}" ]; then
+        FRAME_EYECAL_CONF="$t/c.conf" run_arm -E "LD_PRELOAD=$lib" "$harness" 2>&1
+    else
+        LD_PRELOAD="$lib" FRAME_EYECAL_CONF="$t/c.conf" "$harness" 2>&1
+    fi
+}
 
-base=$("$t/harness" 2>&1 | grep '^after publish' | sed 's/[|+.]/\\&/g')
+base=$(run_arm "$t/harness" 2>&1 | grep '^after publish' | sed 's/[|+.]/\\&/g')
 rm -f /dev/shm/frame-eyecal-shim
-out=$(LD_PRELOAD=../build/frame_eyecal_shim.so FRAME_EYECAL_CONF="$t/c.conf" "$t/harness" 2>&1)
+out=$(run ../build/frame_eyecal_shim.so)
 expect "production shim on an unknown build stays passive" "unknown build, passive" "$out"
 expect "  and writes no status file (only the tracker itself does)" "^none$" "$([ -e /dev/shm/frame-eyecal-shim ] && echo exists || echo none)"
 expect "  and leaves the record alone" "$base" "$out"
@@ -81,13 +98,13 @@ expect "geo without geoconf: off" "geo mode 0" "$(run)"
 rm -f "$t/c.conf"
 expect "no conf: Valve's output" "$base" "$(run)"
 printf "id early\n" >"$t/c.conf"
-out=$(LD_PRELOAD="$t/shim_test.so" FRAME_EYECAL_CONF="$t/c.conf" "$t/harness_early" 2>&1)
+out=$(run "$t/shim_test.so" "$t/harness_early")
 expect "an unlock in another library's constructor (before the shim's): shim still verified" "eyetracking build verified" "$out"
 expect "  and its conf loaded" "id 'early'" "$out"
 
-"$t/gate_test" || fails=$((fails + 1))
-"$t/unit_test" test/model_sample.conf || fails=$((fails + 1))
-"$t/rc_test" test/model_sample.conf || fails=$((fails + 1))
+run_arm "$t/gate_test" || fails=$((fails + 1))
+run_arm "$t/unit_test" test/model_sample.conf || fails=$((fails + 1))
+run_arm "$t/rc_test" test/model_sample.conf || fails=$((fails + 1))
 # Optional recorded-frame test (requires $GEO_DATA/pairs.bin and model confs)
 if [ "$v3" = 1 ]; then
     truncate -s 16M "$t/buf"
@@ -96,7 +113,7 @@ if [ "$v3" = 1 ]; then
     for f in model sh both live36 burst; do
         sed '/^weq /d' "$GEO_DATA/$f.conf" >"$t/$f.conf" || fails=$((fails + 1))
     done
-    EYECAM_BUF="$t/buf" "$t/v3_test" "$GEO_DATA/pairs.bin" "$t/model.conf" "$t/sh.conf" "$t/both.conf" \
+    EYECAM_BUF="$t/buf" run_arm "$t/v3_test" "$GEO_DATA/pairs.bin" "$t/model.conf" "$t/sh.conf" "$t/both.conf" \
         "$t/live36.conf" "$t/burst.conf" || fails=$((fails + 1))
 else
     echo "SKIP: v3_test (recorded eye frames: set GEO_DATA)"
