@@ -144,11 +144,17 @@ nix flake check -L
 
 The build produces `result/frame-eyecal.tar.gz` for SteamOS and runs the arm64 shim tests. On x86_64 it
 cross-compiles and runs those tests under QEMU user mode without requiring binfmt registration.
-The check also runs the native unit tests and tracker script tests. The optional recorded-frame test needs
-separate test data and is skipped in the sandbox.
+`nix flake check` runs the following checks and saves a text report for each.
 
-When updating the SDK or JSON pins, set the SDK derivation's `outputHash` to `lib.fakeHash` and run
-`nix build`. Copy the reported hash into `flake.nix` and rerun the build.
+- `unit` runs `tests/run.sh` with the native compiler, including the sanitizer and tracker script tests.
+- `archive` verifies the checksum, version, executable permissions, arm64 binaries, glibc requirements and
+  SteamVR library paths in the packaged archive.
+
+For example, on x86_64 Linux, use `cat "$(nix build --no-link --print-out-paths .#checks.x86_64-linux.unit)"`
+to read the unit test report. The optional recorded-frame test requires separate data and is skipped in the sandbox.
+
+After updating the SDK or JSON pins, set `outputHash = "";` in `nix/sdk.nix` and run `nix build`.
+Replace the empty string with the hash reported by Nix and rerun the build.
 
 ### Container
 

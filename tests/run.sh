@@ -10,6 +10,6 @@ tools/compile-par.sh build/test-obj tests/*.cpp \
     src/custom_cal.cpp src/tracker_switch.cpp src/proc.cpp src/settings_file.cpp src/canvas.cpp \
     -- $flags -isystem build/json -I/usr/include/freetype2
 # shellcheck disable=SC2086
-g++ $flags -o build/tests build/test-obj/*.o -lfreetype -lpng16
+"${CXX:-g++}" $flags -o build/tests build/test-obj/*.o -lfreetype -lpng16
 build/tests
 tests/tracker_script_test.sh

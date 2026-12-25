@@ -13,30 +13,31 @@ printf '%s\n' '#include <pthread.h>' 'static pthread_mutex_t mu = PTHREAD_MUTEX_
     '__attribute__((constructor)) static void early(void) { pthread_mutex_lock(&mu); pthread_mutex_unlock(&mu); }' >"$t/early.c"
 # The compiles are independent and run in parallel (slow under qemu); the tests run one at a time below, since
 # they share /dev/shm.
+cc=${CC:-gcc}
 CT="-std=gnu11 -O2 -Wall -Wextra -Wshadow -Wno-unused-function"
 pids=""
 build() {
     "$@" &
     pids="$pids $!"
 }
-build gcc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function -fPIC -shared -DFRAME_EYECAL_SHIM_TEST -o "$t/shim_test.so" frame_eyecal_shim.c -lm -ldl -lpthread
-build gcc -std=gnu11 -O2 -Wall -o "$t/harness" test/harness.c -lm
+build "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function -fPIC -shared -DFRAME_EYECAL_SHIM_TEST -o "$t/shim_test.so" frame_eyecal_shim.c -lm -ldl -lpthread
+build "$cc" -std=gnu11 -O2 -Wall -o "$t/harness" test/harness.c -lm
 build_early() {
-    gcc -fPIC -shared -o "$t/libearly.so" "$t/early.c" -lpthread &&
-        gcc -std=gnu11 -O2 -Wall -o "$t/harness_early" test/harness.c -Wl,--no-as-needed "$t/libearly.so" -Wl,-rpath,"$t" -lm
+    "$cc" -fPIC -shared -o "$t/libearly.so" "$t/early.c" -lpthread &&
+        "$cc" -std=gnu11 -O2 -Wall -o "$t/harness_early" test/harness.c -Wl,--no-as-needed "$t/libearly.so" -Wl,-rpath,"$t" -lm
 }
 build build_early
 # shellcheck disable=SC2086 # CT and SAN are flag lists
-build gcc $CT $SAN -o "$t/gate_test" test/gate_test.c -lm -ldl
+build "$cc" $CT $SAN -o "$t/gate_test" test/gate_test.c -lm -ldl
 # shellcheck disable=SC2086
-build gcc $CT $SAN -o "$t/unit_test" test/unit_test.c -lm -ldl -lpthread
+build "$cc" $CT $SAN -o "$t/unit_test" test/unit_test.c -lm -ldl -lpthread
 # shellcheck disable=SC2086
-build gcc $CT $SAN -o "$t/rc_test" test/rc_test.c -lm -ldl -lpthread
+build "$cc" $CT $SAN -o "$t/rc_test" test/rc_test.c -lm -ldl -lpthread
 v3=0
 if [ -n "${GEO_DATA:-}" ] && [ -f "$GEO_DATA/pairs.bin" ]; then
     v3=1
     # shellcheck disable=SC2086
-    build gcc $CT $SAN -o "$t/v3_test" test/v3_test.c -lm -ldl -lpthread
+    build "$cc" $CT $SAN -o "$t/v3_test" test/v3_test.c -lm -ldl -lpthread
 fi
 for p in $pids; do wait "$p" || {
     echo "shim tests: a compile failed" >&2
