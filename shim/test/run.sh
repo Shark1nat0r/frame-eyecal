@@ -13,30 +13,31 @@ printf '%s\n' '#include <pthread.h>' 'static pthread_mutex_t mu = PTHREAD_MUTEX_
     '__attribute__((constructor)) static void early(void) { pthread_mutex_lock(&mu); pthread_mutex_unlock(&mu); }' >"$t/early.c"
 # The compiles are independent and run in parallel (slow under qemu); the tests run one at a time below, since
 # they share /dev/shm.
+cc=${CC:-gcc}
 CT="-std=gnu11 -O2 -Wall -Wextra -Wshadow -Wno-unused-function"
 pids=""
 build() {
     "$@" &
     pids="$pids $!"
 }
-build gcc -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function -fPIC -shared -DFRAME_EYECAL_SHIM_TEST -o "$t/shim_test.so" frame_eyecal_shim.c -lm -ldl -lpthread
-build gcc -std=gnu11 -O2 -Wall -o "$t/harness" test/harness.c -lm
+build "$cc" -std=gnu11 -O2 -Wall -Wextra -Werror -Wno-unused-function -fPIC -shared -DFRAME_EYECAL_SHIM_TEST -o "$t/shim_test.so" frame_eyecal_shim.c -lm -ldl -lpthread
+build "$cc" -std=gnu11 -O2 -Wall -o "$t/harness" test/harness.c -lm
 build_early() {
-    gcc -fPIC -shared -o "$t/libearly.so" "$t/early.c" -lpthread &&
-        gcc -std=gnu11 -O2 -Wall -o "$t/harness_early" test/harness.c -Wl,--no-as-needed "$t/libearly.so" -Wl,-rpath,"$t" -lm
+    "$cc" -fPIC -shared -o "$t/libearly.so" "$t/early.c" -lpthread &&
+        "$cc" -std=gnu11 -O2 -Wall -o "$t/harness_early" test/harness.c -Wl,--no-as-needed "$t/libearly.so" -Wl,-rpath,"$t" -lm
 }
 build build_early
 # shellcheck disable=SC2086 # CT and SAN are flag lists
-build gcc $CT $SAN -o "$t/gate_test" test/gate_test.c -lm -ldl
+build "$cc" $CT $SAN -o "$t/gate_test" test/gate_test.c -lm -ldl
 # shellcheck disable=SC2086
-build gcc $CT $SAN -o "$t/unit_test" test/unit_test.c -lm -ldl -lpthread
+build "$cc" $CT $SAN -o "$t/unit_test" test/unit_test.c -lm -ldl -lpthread
 # shellcheck disable=SC2086
-build gcc $CT $SAN -o "$t/rc_test" test/rc_test.c -lm -ldl -lpthread
+build "$cc" $CT $SAN -o "$t/rc_test" test/rc_test.c -lm -ldl -lpthread
 v3=0
 if [ -n "${GEO_DATA:-}" ] && [ -f "$GEO_DATA/pairs.bin" ]; then
     v3=1
     # shellcheck disable=SC2086
-    build gcc $CT $SAN -o "$t/v3_test" test/v3_test.c -lm -ldl -lpthread
+    build "$cc" $CT $SAN -o "$t/v3_test" test/v3_test.c -lm -ldl -lpthread
 fi
 for p in $pids; do wait "$p" || {
     echo "shim tests: a compile failed" >&2
@@ -50,11 +51,28 @@ expect() {
         fails=$((fails + 1))
     fi
 }
-run() { LD_PRELOAD="$t/shim_test.so" FRAME_EYECAL_CONF="$t/c.conf" "$t/harness" 2>&1; }
+# Cross builds can run the tests without a system-wide binfmt registration.
+# Pass the guest preload to QEMU so the host loader never tries to load it.
+run_arm() {
+    if [ -n "${QEMU_AARCH64:-}" ]; then
+        "$QEMU_AARCH64" "$@"
+    else
+        "$@"
+    fi
+}
+run() {
+    lib=${1:-$t/shim_test.so}
+    harness=${2:-$t/harness}
+    if [ -n "${QEMU_AARCH64:-}" ]; then
+        FRAME_EYECAL_CONF="$t/c.conf" run_arm -E "LD_PRELOAD=$lib" "$harness" 2>&1
+    else
+        LD_PRELOAD="$lib" FRAME_EYECAL_CONF="$t/c.conf" "$harness" 2>&1
+    fi
+}
 
-base=$("$t/harness" 2>&1 | grep '^after publish' | sed 's/[|+.]/\\&/g')
+base=$(run_arm "$t/harness" 2>&1 | grep '^after publish' | sed 's/[|+.]/\\&/g')
 rm -f /dev/shm/frame-eyecal-shim
-out=$(LD_PRELOAD=../build/frame_eyecal_shim.so FRAME_EYECAL_CONF="$t/c.conf" "$t/harness" 2>&1)
+out=$(run ../build/frame_eyecal_shim.so)
 expect "production shim on an unknown build stays passive" "unknown build, passive" "$out"
 expect "  and writes no status file (only the tracker itself does)" "^none$" "$([ -e /dev/shm/frame-eyecal-shim ] && echo exists || echo none)"
 expect "  and leaves the record alone" "$base" "$out"
@@ -81,13 +99,13 @@ expect "geo without geoconf: off" "geo mode 0" "$(run)"
 rm -f "$t/c.conf"
 expect "no conf: Valve's output" "$base" "$(run)"
 printf "id early\n" >"$t/c.conf"
-out=$(LD_PRELOAD="$t/shim_test.so" FRAME_EYECAL_CONF="$t/c.conf" "$t/harness_early" 2>&1)
+out=$(run "$t/shim_test.so" "$t/harness_early")
 expect "an unlock in another library's constructor (before the shim's): shim still verified" "eyetracking build verified" "$out"
 expect "  and its conf loaded" "id 'early'" "$out"
 
-"$t/gate_test" || fails=$((fails + 1))
-"$t/unit_test" test/model_sample.conf || fails=$((fails + 1))
-"$t/rc_test" test/model_sample.conf || fails=$((fails + 1))
+run_arm "$t/gate_test" || fails=$((fails + 1))
+run_arm "$t/unit_test" test/model_sample.conf || fails=$((fails + 1))
+run_arm "$t/rc_test" test/model_sample.conf || fails=$((fails + 1))
 # Optional recorded-frame test (requires $GEO_DATA/pairs.bin and model confs)
 if [ "$v3" = 1 ]; then
     truncate -s 16M "$t/buf"
@@ -96,7 +114,7 @@ if [ "$v3" = 1 ]; then
     for f in model sh both live36 burst; do
         sed '/^weq /d' "$GEO_DATA/$f.conf" >"$t/$f.conf" || fails=$((fails + 1))
     done
-    EYECAM_BUF="$t/buf" "$t/v3_test" "$GEO_DATA/pairs.bin" "$t/model.conf" "$t/sh.conf" "$t/both.conf" \
+    EYECAM_BUF="$t/buf" run_arm "$t/v3_test" "$GEO_DATA/pairs.bin" "$t/model.conf" "$t/sh.conf" "$t/both.conf" \
         "$t/live36.conf" "$t/burst.conf" || fails=$((fails + 1))
 else
     echo "SKIP: v3_test (recorded eye frames: set GEO_DATA)"

@@ -132,6 +132,32 @@ screenshots is removed by `uninstall.sh`.
 
 ## Build
 
+### Nix
+
+On x86_64 Linux or aarch64 Linux with flakes enabled, run these from the repository root.
+
+```sh
+nix build
+(cd result && sha256sum -c frame-eyecal.tar.gz.sha256)
+nix flake check -L
+```
+
+The build produces `result/frame-eyecal.tar.gz` for SteamOS and runs the arm64 shim tests. On x86_64 it
+cross-compiles and runs those tests under QEMU user mode without requiring binfmt registration.
+`nix flake check` runs the following checks and saves a text report for each.
+
+- `unit` runs `tests/run.sh` with the native compiler, including the sanitizer and tracker script tests.
+- `archive` verifies the checksum, version, executable permissions, arm64 binaries, glibc requirements and
+  SteamVR library paths in the packaged archive.
+
+For example, on x86_64 Linux, use `cat "$(nix build --no-link --print-out-paths .#checks.x86_64-linux.unit)"`
+to read the unit test report. The optional recorded-frame test requires separate data and is skipped in the sandbox.
+
+After updating the SDK or JSON pins, set `outputHash = "";` in `nix/sdk.nix` and run `nix build`.
+Replace the empty string with the hash reported by Nix and rerun the build.
+
+### Container
+
 Requires rootless `podman` and `qemu-aarch64` binfmt (Ubuntu: `qemu-user-binfmt`). The container cross-compiles; only
 the arm64 tests run under qemu.
 
