@@ -9,8 +9,8 @@
 #include "proc.h"
 #include "tracker_record.h"
 
-// SteamVR version shipping kTrackerBuild
-inline constexpr char kCustomSteamVR[] = "2.19.5";
+// SteamVR versions shipping the supported tracker builds.
+inline constexpr char kCustomSteamVR[] = "2.19.5 or 2.19.7";
 
 enum class Tracker { STOCK, CUSTOM };
 

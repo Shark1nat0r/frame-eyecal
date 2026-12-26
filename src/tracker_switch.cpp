@@ -81,7 +81,7 @@ RateAction rate_action(const TrackerChoice &c, double before) {
 }
 
 std::string custom_unsupported(const std::string &build_id) {
-    if (build_id == kTrackerBuild) return "";
+    if (custom_tracker_build(build_id)) return "";
     if (build_id.empty()) return "The eye tracker was not found.";
     return fmt("Needs SteamVR %s. An app update will add newer versions.", kCustomSteamVR);
 }

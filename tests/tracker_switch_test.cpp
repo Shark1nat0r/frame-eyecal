@@ -162,8 +162,11 @@ TEST(forget_in_vrsettings_drops_our_sections_and_puts_the_rate_back) {
     CHECK(forget_in_vrsettings(p, 60)); // no file: nothing to do
 }
 
-TEST(custom_supported_only_on_its_build) {
-    CHECK(custom_unsupported(kTrackerBuild).empty());
+TEST(custom_supported_only_on_verified_builds) {
+    CHECK(custom_unsupported("55201769d7c505d90545cc14565486a5431fff04").empty());
+    CHECK(custom_unsupported("9e2e6d9d18d978c735e81b1ebc0bd3582fad794d").empty());
+    CHECK(!custom_unsupported("9e2e6d9d18d978c735e81b1ebc0bd3582fad794e").empty());
+    CHECK(!custom_unsupported("d2a22aee3fe83919b4e92799e5c22bac445e76b8").empty());
     CHECK(custom_unsupported("0123").find(kCustomSteamVR) != std::string::npos);
     CHECK(!custom_unsupported("").empty());
 }

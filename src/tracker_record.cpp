@@ -16,12 +16,16 @@
 
 #include "common.h"
 #include "geometry.h"
+#include "../shim/tracker_builds.h"
 
-// Verified builds (SteamVR 2.19.5, 2.18.2): time(f64) +5, fixation(f32[3]) +61, L/R rays(f32[3]) +73/+85.
-static const char *const kKnownBuilds[] = {kTrackerBuild, "d2a22aee3fe83919b4e92799e5c22bac445e76b8"};
+bool custom_tracker_build(const std::string &build_id) {
+    return std::any_of(std::begin(kCustomTrackerBuilds), std::end(kCustomTrackerBuilds),
+                       [&](const char *b) { return build_id == b; });
+}
 
+// SteamVR 2.18.2 also has the same fixation point and rays, but a different Custom layout.
 bool known_tracker_build(const std::string &build_id) {
-    return std::any_of(std::begin(kKnownBuilds), std::end(kKnownBuilds), [&](const char *b) { return build_id == b; });
+    return custom_tracker_build(build_id) || build_id == "d2a22aee3fe83919b4e92799e5c22bac445e76b8";
 }
 
 static V3 vec3(const unsigned char *p) {

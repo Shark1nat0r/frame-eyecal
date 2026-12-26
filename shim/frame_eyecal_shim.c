@@ -1,5 +1,5 @@
 // LD_PRELOAD custom eye tracker shim for Valve's `eyetracking` server (passive on unknown build/layout).
-// Verified BuildID 55201769d7c505d90545cc14565486a5431fff04 (SteamOS 0.5.11, SteamVR 2.19.5):
+// Shared layout for SteamVR 2.19.5 and 2.19.7 (exact IDs in tracker_builds.h):
 //   publish (0xf1770): lock(base+0x08); memcpy(base+0x157, rec, 0xebc); ++*(u32*)(base+0x38); unlock(base+0x08)
 //   record: +5 f64 time, +13/+25 L/R gaze (3xf32, -z fwd), +73/+85 2nd L/R pair, +61 fused fixation pt (m, reaches OpenXR)
 //   eye gate (0xf0958): float kl(mean, var, ref_mean, ref_var); call sites L=0x10f4c8, R=0x10f4e4.
@@ -25,9 +25,8 @@
 #include <unistd.h>
 
 #include "shim_proto.h"
+#include "tracker_builds.h"
 
-static const uint8_t k_build_id[20] = {0x55, 0x20, 0x17, 0x69, 0xd7, 0xc5, 0x05, 0xd9, 0x05, 0x45,
-                                       0xcc, 0x14, 0x56, 0x54, 0x86, 0xa5, 0x43, 0x1f, 0xff, 0x04};
 #define MMAP_VERSION 5u
 #define OFF_S2C_MUTEX 0x08
 #define OFF_S2C_COUNT 0x38
@@ -278,6 +277,20 @@ static int gate_patch(uint32_t *fn, uintptr_t base) {
     return 1;
 }
 
+static int supported_build(const uint8_t *id, size_t len) {
+    static const char hex[] = "0123456789abcdef";
+    char text[41];
+    if (len != 20) return 0;
+    for (size_t i = 0; i < len; i++) {
+        text[2 * i] = hex[id[i] >> 4];
+        text[2 * i + 1] = hex[id[i] & 15];
+    }
+    text[40] = 0;
+    for (size_t i = 0; i < sizeof kCustomTrackerBuilds / sizeof kCustomTrackerBuilds[0]; i++)
+        if (!strcmp(text, kCustomTrackerBuilds[i])) return 1;
+    return 0;
+}
+
 static int note_cb(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     if (info->dlpi_name && info->dlpi_name[0]) return 0; // main executable only
@@ -292,7 +305,8 @@ static int note_cb(struct dl_phdr_info *info, size_t size, void *data) {
             memcpy(&descsz, p + 4, 4);
             memcpy(&type, p + 8, 4);
             const uint8_t *desc = p + 12 + ((namesz + 3) & ~3u);
-            if (type == 3 && descsz == 20 && desc + 20 <= end && !memcmp(desc, k_build_id, 20)) *(int *)data = 1;
+            if (type == NT_GNU_BUILD_ID && namesz == 4 && desc + descsz <= end &&
+                !memcmp(p + 12, "GNU", 4) && supported_build(desc, descsz)) *(int *)data = 1;
             p = desc + ((descsz + 3) & ~3u);
         }
     }

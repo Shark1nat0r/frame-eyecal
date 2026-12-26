@@ -15,8 +15,6 @@
 #include "geometry.h"
 
 inline constexpr char kTrackerBin[] = "/opt/steamvr/tools/eyetracking/bin/linuxarm64/eyetracking";
-// Verified tracker build ID (SteamVR 2.19.5); matched by shim's k_build_id.
-inline constexpr char kTrackerBuild[] = "55201769d7c505d90545cc14565486a5431fff04";
 inline constexpr char kTrackerMmap[] = "/dev/shm/eye-server.mmap";
 inline constexpr size_t kRecCount = 0x38, kRecStart = 0x157, kRecSize = 97; // through right-eye ray
 // Offsets inside the record: fixation point and left/right rays (f32[3] each).
@@ -35,6 +33,8 @@ bool parse_record(const unsigned char *rec, EyeRecord &out);
 std::string elf_build_id(const std::string &path);
 // The installed tracker's build ID, read once per process ("" if not found).
 const std::string &tracker_build_id();
+// All Custom builds also support read-only access. Older builds may only support reading.
+bool custom_tracker_build(const std::string &build_id);
 bool known_tracker_build(const std::string &build_id);
 // Returns "" if usable, else error string; does not mmap.
 std::string tracker_record_problem();
