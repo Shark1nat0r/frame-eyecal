@@ -1,5 +1,5 @@
-clang-format==23.1.5
-clang-tidy==23.1.7
+clang-format==23.1.8
+clang-tidy==23.1.8
 shellcheck-py==0.12.0.1
-hadolint-py==2.16.1.0
-semgrep==1.189.0
+hadolint-py==2.17.0.0
+semgrep==1.190.0
